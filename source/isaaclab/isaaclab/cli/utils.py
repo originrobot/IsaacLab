@@ -125,12 +125,12 @@ def _colorize(text: str, color: str, stream: IO[str]) -> str:
     """Colorize bit of text, if the stream supports colors or colors aren't disabled.
 
     Args:
-        text: Text to colorize.
+        label: Text to colorize.
         color: ANSI color code prefix.
         stream: Output stream used to detectcolor support.
 
     Returns:
-        Colorized text when supported; otherwise the original text.
+        Colorized label when supported; otherwise the original label.
     """
 
     if os.environ.get("NO_COLOR"):

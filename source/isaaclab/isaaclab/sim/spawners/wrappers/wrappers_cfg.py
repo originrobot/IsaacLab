@@ -43,12 +43,12 @@ class MultiAssetSpawnerCfg(RigidObjectSpawnerCfg, DeformableObjectSpawnerCfg):
 
     random_choice: bool = True
     """ This parameter is ignored.
-    See ``clone_strategy`` in :class:`~isaaclab.cloner.CloneCfg` for details.
+    See :attr:`isaaclab.scene.interactive_scene_cfg.InteractiveSceneCfg.random_heterogeneous_cloning` for details.
 
     .. warning::
 
         This attribute is deprecated. Use
-        ``clone_strategy`` in :class:`~isaaclab.cloner.CloneCfg` instead.
+        :attr:`~isaaclab.scene.interactive_scene_cfg.InteractiveSceneCfg.random_heterogeneous_cloning` instead.
     """
 
 
@@ -86,5 +86,5 @@ class MultiUsdFileCfg(UsdFileCfg):
     .. warning::
 
         This attribute is deprecated. Use
-        ``clone_strategy`` in :class:`~isaaclab.cloner.CloneCfg` instead.
+        :attr:`~isaaclab.scene.interactive_scene_cfg.InteractiveSceneCfg.random_heterogeneous_cloning` instead.
     """

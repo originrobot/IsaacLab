@@ -1,0 +1,413 @@
+{
+ "manifest_version": 3,
+ "kit_version": "v2.2",
+ "kind": "scene",
+ "asset_id": "reach_franka",
+ "export_name": "reach_franka",
+ "source_usd": "isaaclab:Isaac-Reach-Franka",
+ "variants": {},
+ "units": "meters",
+ "up_axis": "Z",
+ "gltf_axis_conversion": "zup_to_gltf_negx_z_y__o3de_net_identity",
+ "gltf_export_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_gltf_import_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_net_transform": "identity",
+ "stage_meters_per_unit": 1.0,
+ "mesh_id_rule": "meshhash-v1",
+ "count_convention": "visible-render (purpose default|render, not invisible)",
+ "scene": {
+  "env_root": "/World/envs",
+  "envs_exported": [
+   0,
+   1,
+   2,
+   3
+  ],
+  "max_envs": 16,
+  "skip": [
+   "/World/envs/env_[^/]+/Robot"
+  ],
+  "env_sources": {
+   "0": 0,
+   "1": 0,
+   "2": 0,
+   "3": 0
+  },
+  "task": "Isaac-Reach-Franka",
+  "num_envs": 4,
+  "presets": [
+   "physics=newton_mjwarp"
+  ],
+  "articulations": [
+   {
+    "name": "robot",
+    "prim_path": "/World/envs/env_[^/]+/Robot",
+    "spawn_scale": null
+   }
+  ],
+  "clone_strategy": "sequential",
+  "world_prototype_layout": [
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ "mesh_assets": [
+  {
+   "mesh_asset_id": "reach_franka/1a5e489203ac0563",
+   "content_hash": "1a5e489203ac0563138b2082134190b8236e99d4497dc5c33b4e44db06847a74",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/1a5e489203ac0563.glb",
+   "usd_source": "/World/envs/env_0/Table/geometry/mesh",
+   "usd_source_example": "/World/envs/env_0/Table/geometry/mesh",
+   "bbox_min": [
+    -0.45,
+    -0.45,
+    -0.45
+   ],
+   "bbox_max": [
+    0.45,
+    0.45,
+    0.45
+   ],
+   "src_points": 0,
+   "src_faces": 12,
+   "tris": 12,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": true,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": "Cube",
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 12,
+     "verts": 36
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "reach_franka/2fc37aaaf426d548",
+   "content_hash": "2fc37aaaf426d54800d4cccd1879cfcfbe203fa736c98c70d402d8ef302afa9f",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/2fc37aaaf426d548.glb",
+   "usd_source": "/World/ground/Environment/Geometry",
+   "usd_source_example": "/World/ground/Environment/Geometry",
+   "bbox_min": [
+    -0.5,
+    -0.5,
+    0.0
+   ],
+   "bbox_max": [
+    0.5,
+    0.5,
+    0.0
+   ],
+   "src_points": 4,
+   "src_faces": 1,
+   "tris": 2,
+   "has_uv": true,
+   "uv_primvar": "st",
+   "uv_reason": "texcoord_role",
+   "uv_generated": false,
+   "has_normals": true,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 2,
+     "verts": 4
+    }
+   ]
+  }
+ ],
+ "materials": {
+  "/World/ground/Looks/theGrid": {
+   "source": "mdl:OmniPBR.mdl",
+   "usd_path": "/World/ground/Looks/theGrid",
+   "material_outputs": [
+    "mdl:displacement",
+    "mdl:surface",
+    "mdl:volume"
+   ],
+   "mdl_sub_identifier": "OmniPBR",
+   "base_color": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "base_color_texture": "<asset-cache>/https/omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.2/Isaac/IsaacLab/Environments/Grid/default_ground_plane_checker_v1/Materials/Textures/default_ground_plane_albedo.png",
+   "base_color_tint": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "project_uvw": false,
+   "roughness": 1.0,
+   "roughness_texture": "<asset-cache>/https/omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.2/Isaac/IsaacLab/Environments/Grid/default_ground_plane_checker_v1/Materials/Textures/default_ground_plane_roughness.png",
+   "specular_level": 0.25,
+   "uv_scale": [
+    1.0,
+    1.0
+   ],
+   "unmapped_inputs": {
+    "reflection_roughness_texture_influence": 1.0
+   }
+  }
+ },
+ "visual_prims": [
+  {
+   "prim_path": "/World/envs/env_0/Table/geometry/mesh",
+   "mesh_asset_id": "reach_franka/1a5e489203ac0563",
+   "env": 0,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     1.75
+    ],
+    [
+     0.0,
+     1.444444,
+     0.0,
+     -1.25
+    ],
+    [
+     0.0,
+     0.0,
+     1.111111,
+     -0.5
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "static",
+   "object": "Table",
+   "body_path": null,
+   "local_to_link": null
+  },
+  {
+   "prim_path": "/World/envs/env_1/Table/geometry/mesh",
+   "mesh_asset_id": "reach_franka/1a5e489203ac0563",
+   "env": 1,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     1.75
+    ],
+    [
+     0.0,
+     1.444444,
+     0.0,
+     1.25
+    ],
+    [
+     0.0,
+     0.0,
+     1.111111,
+     -0.5
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "static",
+   "object": "Table",
+   "body_path": null,
+   "local_to_link": null,
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_2/Table/geometry/mesh",
+   "mesh_asset_id": "reach_franka/1a5e489203ac0563",
+   "env": 2,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -0.75
+    ],
+    [
+     0.0,
+     1.444444,
+     0.0,
+     -1.25
+    ],
+    [
+     0.0,
+     0.0,
+     1.111111,
+     -0.5
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "static",
+   "object": "Table",
+   "body_path": null,
+   "local_to_link": null,
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_3/Table/geometry/mesh",
+   "mesh_asset_id": "reach_franka/1a5e489203ac0563",
+   "env": 3,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -0.75
+    ],
+    [
+     0.0,
+     1.444444,
+     0.0,
+     1.25
+    ],
+    [
+     0.0,
+     0.0,
+     1.111111,
+     -0.5
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "static",
+   "object": "Table",
+   "body_path": null,
+   "local_to_link": null,
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/ground/Environment/Geometry",
+   "mesh_asset_id": "reach_franka/2fc37aaaf426d548",
+   "env": null,
+   "material": "/World/ground/Looks/theGrid",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     100.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     100.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     -1.05
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "static",
+   "object": "ground",
+   "body_path": null,
+   "local_to_link": null
+  }
+ ],
+ "stats": {
+  "unique_meshes": 2,
+  "visual_prims": 5,
+  "replicated_prims": 3,
+  "tris_total": 14,
+  "normals_repaired": 0,
+  "normals_fallback_default": 0,
+  "seconds": 1.85
+ }
+}

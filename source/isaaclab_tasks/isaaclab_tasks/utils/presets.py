@@ -12,6 +12,7 @@ from isaaclab_visualizers.kit import KitBackendCfg
 from isaaclab_visualizers.newton import NewtonGLBackendCfg, NewtonRTXBackendCfg
 from isaaclab_visualizers.rerun import RerunBackendCfg
 from isaaclab_visualizers.viser import ViserBackendCfg
+from isaaclab_o3de.visualizers import O3DEBackendCfg
 
 from isaaclab.renderers.renderer_cfg import RendererCfg
 from isaaclab.utils import configclass
@@ -60,6 +61,7 @@ class MultiBackendVisualizerCfg(PresetCfg):
     newton_rtx: NewtonRTXBackendCfg = NewtonRTXBackendCfg()
     rerun: RerunBackendCfg = RerunBackendCfg()
     viser: ViserBackendCfg = ViserBackendCfg()
+    o3de: O3DEBackendCfg = O3DEBackendCfg()
     none: list[VisualizerBackendCfg] = []
     default: list[VisualizerBackendCfg] = []
 

@@ -307,13 +307,11 @@ class ActuatorControl(ABC):
         """
         raise NotImplementedError
 
-    def reset_native_actuators(self, env_ids: Sequence[int] | slice, env_mask: wp.array | None = None) -> None:
+    def reset_native_actuators(self, env_ids: Sequence[int] | slice) -> None:
         """Reset backend-native actuator state.
 
         Args:
             env_ids: Environments to reset.
-            env_mask: Boolean mask of the environments to reset. Shape is (num_instances,). Takes precedence over
-                ``env_ids``. Defaults to None.
         """
 
 

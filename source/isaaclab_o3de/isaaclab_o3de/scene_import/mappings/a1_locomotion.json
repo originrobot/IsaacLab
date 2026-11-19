@@ -1,0 +1,31 @@
+{
+  "mapping_version": 1,
+  "scene_id": "a1_locomotion",
+  "robots": [
+    {
+      "name": "a1",
+      "links": [
+        { "link": "trunk", "size": [0.26, 0.14, 0.07], "color": [0.35, 0.35, 0.40] },
+        { "link": "FL_hip", "size": [0.07, 0.07, 0.06], "color": [0.90, 0.20, 0.20] },
+        { "link": "FL_thigh", "size": [0.06, 0.06, 0.10], "color": [0.90, 0.20, 0.20] },
+        { "link": "FL_calf", "size": [0.05, 0.05, 0.11], "color": [0.90, 0.20, 0.20] },
+        { "link": "FL_foot", "size": [0.04, 0.04, 0.04], "color": [0.90, 0.20, 0.20] },
+        { "link": "FR_hip", "size": [0.07, 0.07, 0.06], "color": [0.20, 0.90, 0.20] },
+        { "link": "FR_thigh", "size": [0.06, 0.06, 0.10], "color": [0.20, 0.90, 0.20] },
+        { "link": "FR_calf", "size": [0.05, 0.05, 0.11], "color": [0.20, 0.90, 0.20] },
+        { "link": "FR_foot", "size": [0.04, 0.04, 0.04], "color": [0.20, 0.90, 0.20] },
+        { "link": "RL_hip", "size": [0.07, 0.07, 0.06], "color": [0.20, 0.20, 0.90] },
+        { "link": "RL_thigh", "size": [0.06, 0.06, 0.10], "color": [0.20, 0.20, 0.90] },
+        { "link": "RL_calf", "size": [0.05, 0.05, 0.11], "color": [0.20, 0.20, 0.90] },
+        { "link": "RL_foot", "size": [0.04, 0.04, 0.04], "color": [0.20, 0.20, 0.90] },
+        { "link": "RR_hip", "size": [0.07, 0.07, 0.06], "color": [0.95, 0.70, 0.10] },
+        { "link": "RR_thigh", "size": [0.06, 0.06, 0.10], "color": [0.95, 0.70, 0.10] },
+        { "link": "RR_calf", "size": [0.05, 0.05, 0.11], "color": [0.95, 0.70, 0.10] },
+        { "link": "RR_foot", "size": [0.04, 0.04, 0.04], "color": [0.95, 0.70, 0.10] }
+      ]
+    }
+  ],
+  "static_objects": [],
+  "dynamic_objects": [],
+  "camera_mounts": []
+}

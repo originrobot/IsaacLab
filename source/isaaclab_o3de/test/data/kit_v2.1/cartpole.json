@@ -1,0 +1,352 @@
+{
+ "manifest_version": 2,
+ "kit_version": "v2.1",
+ "asset_id": "cartpole",
+ "source_usd": "/workspace/usd_verif/assets/IsaacLab/Robots/Classic/Cartpole/cartpole.usd",
+ "variants": {},
+ "units": "meters",
+ "up_axis": "Z",
+ "gltf_axis_conversion": "zup_to_gltf_negx_z_y__o3de_net_identity",
+ "gltf_export_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_gltf_import_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_net_transform": "identity",
+ "stage_meters_per_unit": 1.0,
+ "mesh_id_rule": "meshhash-v1",
+ "count_convention": "visible-render (purpose default|render, not invisible)",
+ "mesh_assets": [
+  {
+   "mesh_asset_id": "cartpole/fde2d3292adf28e4",
+   "content_hash": "fde2d3292adf28e4d17f37fe8e058167691967554385c65cb565409a7a8d6cbf",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/fde2d3292adf28e4.glb",
+   "usd_source": "/cartpole/cart/visuals/mesh_0",
+   "usd_source_example": "/cartpole/cart/visuals/mesh_0",
+   "bbox_min": [
+    -0.5,
+    -0.5,
+    -0.5
+   ],
+   "bbox_max": [
+    0.5,
+    0.5,
+    0.5
+   ],
+   "src_points": 0,
+   "src_faces": 12,
+   "tris": 12,
+   "has_uv": false,
+   "uv_primvar": null,
+   "uv_reason": null,
+   "has_normals": true,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": "Cube",
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 12,
+     "verts": 36
+    }
+   ]
+  }
+ ],
+ "materials": {
+  "/cartpole/cart/visuals/Looks/material": {
+   "source": "mdl:OmniPBR.mdl",
+   "usd_path": "/cartpole/cart/visuals/Looks/material",
+   "material_outputs": [
+    "mdl:displacement",
+    "mdl:surface",
+    "mdl:volume"
+   ],
+   "mdl_sub_identifier": "OmniPBR",
+   "base_color": [
+    0.47679322957992554,
+    0.4767884612083435,
+    0.4767884612083435
+   ],
+   "base_color_tint": [
+    0.35037118196487427,
+    0.5060563087463379,
+    0.6919831037521362
+   ]
+  },
+  "/cartpole/pole/visuals/Looks/material": {
+   "source": "mdl:OmniPBR.mdl",
+   "usd_path": "/cartpole/pole/visuals/Looks/material",
+   "material_outputs": [
+    "mdl:displacement",
+    "mdl:surface",
+    "mdl:volume"
+   ],
+   "mdl_sub_identifier": "OmniPBR",
+   "base_color": [
+    0.5232067108154297,
+    0.5232014656066895,
+    0.5232014656066895
+   ],
+   "base_color_tint": [
+    0.11999999731779099,
+    0.14000000059604645,
+    0.29999998211860657
+   ]
+  },
+  "/cartpole/slider/visuals/Looks/material": {
+   "source": "mdl:OmniPBR.mdl",
+   "usd_path": "/cartpole/slider/visuals/Looks/material",
+   "material_outputs": [
+    "mdl:displacement",
+    "mdl:surface",
+    "mdl:volume"
+   ],
+   "mdl_sub_identifier": "OmniPBR",
+   "base_color": [
+    1.0,
+    0.9999899864196777,
+    0.9999899864196777
+   ],
+   "base_color_tint": [
+    0.9199999570846558,
+    0.5899999737739563,
+    0.19999998807907104
+   ]
+  }
+ },
+ "visual_prims": [
+  {
+   "prim_path": "/cartpole/cart/visuals/mesh_0",
+   "mesh_asset_id": "cartpole/fde2d3292adf28e4",
+   "link": "cart",
+   "local_to_link": [
+    [
+     0.2,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.25,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.2,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "local_to_world": [
+    [
+     0.2,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.25,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.2,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "material": "/cartpole/cart/visuals/Looks/material",
+   "subset_materials": null
+  },
+  {
+   "prim_path": "/cartpole/pole/visuals/mesh_0",
+   "mesh_asset_id": "cartpole/fde2d3292adf28e4",
+   "link": "pole",
+   "local_to_link": [
+    [
+     0.04,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.06,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.47
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "local_to_world": [
+    [
+     0.04,
+     0.0,
+     0.0,
+     0.12
+    ],
+    [
+     0.0,
+     0.06,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.47
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "material": "/cartpole/pole/visuals/Looks/material",
+   "subset_materials": null
+  },
+  {
+   "prim_path": "/cartpole/slider/visuals/mesh_0",
+   "mesh_asset_id": "cartpole/fde2d3292adf28e4",
+   "link": "slider",
+   "local_to_link": [
+    [
+     0.03,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.06,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "local_to_world": [
+    [
+     0.03,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     8.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.06,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "material": "/cartpole/slider/visuals/Looks/material",
+   "subset_materials": null
+  }
+ ],
+ "stats": {
+  "unique_meshes": 1,
+  "visual_prims": 3,
+  "tris_total": 12,
+  "normals_repaired": 0,
+  "normals_fallback_default": 0,
+  "seconds": 0.1
+ }
+}

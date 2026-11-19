@@ -1,0 +1,291 @@
+{
+ "manifest_version": 2,
+ "kit_version": "v2.4",
+ "asset_id": "table_instanceable",
+ "export_name": "table",
+ "source_usd": "D:/usd_o3de_verif/assets/Props/Mounts/SeattleLabTable/table_instanceable.usd",
+ "variants": {},
+ "units": "meters",
+ "up_axis": "Z",
+ "gltf_axis_conversion": "zup_to_gltf_negx_z_y__o3de_net_identity",
+ "gltf_export_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_gltf_import_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_net_transform": "identity",
+ "stage_meters_per_unit": 1.0,
+ "mesh_id_rule": "meshhash-v1",
+ "count_convention": "visible-render (purpose default|render, not invisible)",
+ "mesh_assets": [
+  {
+   "mesh_asset_id": "table_instanceable/1746ee45b46cd369",
+   "content_hash": "1746ee45b46cd369a719eea680e2cf630e3e1755a3522bfd7a6dd8ccc008d007",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/1746ee45b46cd369.glb",
+   "usd_source": "/DemoTable/Visuals/TableGeom",
+   "usd_source_example": "/DemoTable/Visuals/TableGeom",
+   "bbox_min": [
+    -45.95002365112305,
+    -55.41269302368164,
+    -103.98249053955078
+   ],
+   "bbox_max": [
+    120.00000762939453,
+    86.45551300048828,
+    71.51359558105469
+   ],
+   "src_points": 49901,
+   "src_faces": 99973,
+   "tris": 99973,
+   "has_uv": true,
+   "uv_primvar": "st_0",
+   "uv_reason": "name_order",
+   "uv_generated": false,
+   "has_normals": true,
+   "normals_repaired": 15,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "subset:subset",
+     "tris": 91165,
+     "verts": 273495
+    },
+    {
+     "material_slot": "subset:subset_1",
+     "tris": 8808,
+     "verts": 26424
+    }
+   ]
+  }
+ ],
+ "materials": {
+  "/DemoTable/Visuals/Looks/table_base": {
+   "source": "mdl:OmniPBR.mdl",
+   "usd_path": "/DemoTable/Visuals/Looks/table_base",
+   "material_outputs": [
+    "mdl:displacement",
+    "mdl:surface",
+    "mdl:volume"
+   ],
+   "mdl_sub_identifier": "OmniPBR",
+   "authored_info_id": "mdl:OmniPBR",
+   "albedo_add": 0.0,
+   "base_color_texture": "textures/DemoTable_TableBase_BaseColor.png",
+   "metallic_texture": "textures/DemoTable_TableBase_Metallic.png",
+   "normal_texture": "textures/DemoTable_TableBase_Normal.png",
+   "roughness_texture": "textures/DemoTable_TableBase_Roughness.png",
+   "unmapped_inputs": {
+    "metallic_texture_influence": 1.0,
+    "reflection_roughness_texture_influence": 1.0
+   }
+  },
+  "/DemoTable/Visuals/Looks/table_parts": {
+   "source": "mdl:OmniPBR.mdl",
+   "usd_path": "/DemoTable/Visuals/Looks/table_parts",
+   "material_outputs": [
+    "mdl:displacement",
+    "mdl:surface",
+    "mdl:volume"
+   ],
+   "mdl_sub_identifier": "OmniPBR",
+   "authored_info_id": "mdl:OmniPBR",
+   "normal_texture": "textures/DemoTable_TableParts_Normal.png",
+   "metallic_texture": "textures/DemoTable_TableParts_Metallic.png",
+   "base_color_texture": "textures/DemoTable_TableParts_BaseColor.png",
+   "albedo_add": 0.04999999701976776,
+   "roughness_texture": "textures/DemoTable_TableParts_Roughness.png",
+   "unmapped_inputs": {
+    "metallic_texture_influence": 1.0,
+    "reflection_roughness_texture_influence": 1.0
+   }
+  }
+ },
+ "textures": [
+  {
+   "file": "textures/DemoTable_TableBase_BaseColor.png",
+   "sha256": "2cf139f46874df8a133c26eb51405161824ddecb0ce6a094e6477a675656bfe4",
+   "bytes": 6335308,
+   "sources": [
+    "Materials/Textures/DemoTable_TableBase_BaseColor.png"
+   ]
+  },
+  {
+   "file": "textures/DemoTable_TableBase_Metallic.png",
+   "sha256": "c56bdeeecef908a1a6869af71556ad9c43794d0d292e3b8463aa7b82f3367771",
+   "bytes": 119609,
+   "sources": [
+    "Materials/Textures/DemoTable_TableBase_Metallic.png"
+   ]
+  },
+  {
+   "file": "textures/DemoTable_TableBase_Normal.png",
+   "sha256": "bfcbadb3f98c9fe116bc6eb2c040d09196c40ca16347367900f8fd2d3451e10d",
+   "bytes": 34371270,
+   "sources": [
+    "Materials/Textures/DemoTable_TableBase_Normal.png"
+   ]
+  },
+  {
+   "file": "textures/DemoTable_TableBase_Roughness.png",
+   "sha256": "35426471bf910ae4ef32d044b360489de8477c97cf1a75ad25341ef2a25a644b",
+   "bytes": 7077839,
+   "sources": [
+    "Materials/Textures/DemoTable_TableBase_Roughness.png"
+   ]
+  },
+  {
+   "file": "textures/DemoTable_TableParts_BaseColor.png",
+   "sha256": "5d095ed2e4fe2fa18d35a2677f3c281796fba135544439db8ec32d851144fbc0",
+   "bytes": 905610,
+   "sources": [
+    "Materials/Textures/DemoTable_TableParts_BaseColor.png"
+   ]
+  },
+  {
+   "file": "textures/DemoTable_TableParts_Metallic.png",
+   "sha256": "fdcd7dcec52034b60662cccf58c02ae442c0a87d60b099fcf6cd9ccd6cf5535d",
+   "bytes": 414290,
+   "sources": [
+    "Materials/Textures/DemoTable_TableParts_Metallic.png"
+   ]
+  },
+  {
+   "file": "textures/DemoTable_TableParts_Normal.png",
+   "sha256": "9413615d7cf9809f639ec9722022c164ad73a14add32a94293fc7c69d97b601c",
+   "bytes": 13632148,
+   "sources": [
+    "Materials/Textures/DemoTable_TableParts_Normal.png"
+   ]
+  },
+  {
+   "file": "textures/DemoTable_TableParts_Roughness.png",
+   "sha256": "1cb2096ba97d3519f876b9d0dc84822bdd428cf93f0887a8f75e3bba208c4a35",
+   "bytes": 2995685,
+   "sources": [
+    "Materials/Textures/DemoTable_TableParts_Roughness.png"
+   ]
+  }
+ ],
+ "textures_unresolved": [],
+ "visual_prims": [
+  {
+   "prim_path": "/DemoTable/Visuals/TableGeom",
+   "mesh_asset_id": "table_instanceable/1746ee45b46cd369",
+   "link": null,
+   "local_to_link": [
+    [
+     0.01,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.01,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.01,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "local_to_world": [
+    [
+     0.0,
+     -0.01,
+     0.0,
+     0.55
+    ],
+    [
+     0.01,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.01,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "material": "/DemoTable/Visuals/Looks/table_parts",
+   "subset_materials": {
+    "subset": "/DemoTable/Visuals/Looks/table_parts",
+    "subset_1": "/DemoTable/Visuals/Looks/table_base"
+   }
+  }
+ ],
+ "stats": {
+  "unique_meshes": 1,
+  "visual_prims": 1,
+  "tris_total": 99973,
+  "normals_repaired": 15,
+  "normals_fallback_default": 0,
+  "seconds": 0.32
+ }
+}
