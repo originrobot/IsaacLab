@@ -543,6 +543,9 @@ class O3DEVisualizer(BaseVisualizer):
             cfg: Shared visualizer configuration whose ``backend`` is an ``O3DEBackendCfg``.
         """
         super().__init__(cfg)
+        if self.cfg.backend.mode != "legacy":
+            raise ValueError("O3DEVisualizer is legacy-only; select mode=legacy explicitly")
+
         self._client: O3DEBridgeClient | None = None
         self._session: O3DESession | None = None
         self._channel: transport.SharedMemoryStateChannel | None = None

@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from isaaclab.utils import configclass
 from isaaclab.visualizers.visualizer_cfg import VisualizerBackendCfg
@@ -44,7 +44,7 @@ _FALSY = frozenset({"0", "false", "no", "off"})
 
 @configclass
 class O3DEBackendCfg(VisualizerBackendCfg):
-    """Configuration for the O3DE out-of-process visualizer.
+    """Configuration for the native host or explicitly selected legacy visualizer.
 
     The backend runs in **connect-only mode** in P1: the O3DE project (with the
     ``IsaacLabBridge`` Gem) must already be running and listening on the control channel
@@ -57,6 +57,15 @@ class O3DEBackendCfg(VisualizerBackendCfg):
     environment; every visible environment (see :attr:`max_visible_envs`) gets its own copy
     of the env-scoped objects in the O3DE scene.
     """
+
+    mode: Literal["native", "legacy"] = "legacy"
+    """Select native explicitly. The legacy default preserves existing presets; neither mode falls back."""
+
+    native_objects: list[dict] = []
+    """Explicit provider paths and cached visual products; see NativeSceneBinding."""
+
+    native_log_path: str = ""
+    """Optional host log directory. Does not change environment variables or DLL dependencies."""
 
     class_type: type[O3DEVisualizer] | str = "{DIR}.o3de_visualizer:O3DEVisualizer"
     """Visualizer implementation class."""
@@ -149,6 +158,12 @@ class O3DEBackendCfg(VisualizerBackendCfg):
     e.g. for an O3DE host whose project folder this machine cannot read."""
 
     def __post_init__(self):
+        if self.mode not in ("native", "legacy"):
+            raise ValueError("O3DE mode must be native or legacy; automatic fallback is not supported")
+        self.class_type = (
+            "{DIR}.native_visualizer:NativeO3DEVisualizer" if self.mode == "native"
+            else "{DIR}.o3de_visualizer:O3DEVisualizer"
+        )
         # The launch menu (and any wrapper) selects the scene mapping through the
         # O3DE_MAPPING_RESOURCE environment variable; a cfg built after import still honors
         # it, and the field itself stays explicit for library callers.
