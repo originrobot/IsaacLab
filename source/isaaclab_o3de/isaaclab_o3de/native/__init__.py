@@ -2,8 +2,8 @@
 
 This package does not start GameLauncher, does not connect to TCP 7432, and does
 not open the legacy pose shared-memory channel. The extension is loaded only
-after a curated DLL directory (existing profile binaries minus python*.dll) is
-registered with AddDllDirectory.
+after the existing host and matching Release DLL directories are registered
+with AddDllDirectory. Default imports never maintain the legacy deps folder.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Any
 DEFAULT_PROJECT = Path(r"C:\Users\cloud.jin\Workspace\IsaacLabO3DEProject-ptc17")
 DEFAULT_ENGINE = Path(r"C:\Users\cloud.jin\Workspace\o3de")
 HOST_OUTPUT = DEFAULT_PROJECT / "build" / "windows" / "bin" / "host_profile"
-PROFILE_BIN = DEFAULT_PROJECT / "build" / "windows" / "bin" / "profile"
+PROFILE_BIN = DEFAULT_PROJECT / "build" / "windows" / "bin" / "release"
 PYTHON312_ROOT = Path(r"C:\Users\cloud.jin\AppData\Roaming\uv\python\cpython-3.12-windows-x86_64-none")
 _EXCLUDED_DLL_PREFIXES = ("python",)
 
@@ -29,6 +29,7 @@ def host_output_dir() -> Path:
 
 
 def profile_bin_dir() -> Path:
+    """Return the Release runtime directory (legacy API name)."""
     return PROFILE_BIN
 
 
@@ -78,16 +79,16 @@ def _prepare_dll_search() -> None:
     global _dll_dirs
     if _dll_dirs:
         return
-    HOST_OUTPUT.mkdir(parents=True, exist_ok=True)
-    deps = ensure_curated_deps()
-    candidates = [HOST_OUTPUT, deps, PYTHON312_ROOT]
+    if not HOST_OUTPUT.is_dir() or not PROFILE_BIN.is_dir():
+        raise FileNotFoundError("Release host/runtime outputs missing; build Release first")
+    candidates = [HOST_OUTPUT, PROFILE_BIN, PYTHON312_ROOT]
     for path in candidates:
         if path.is_dir():
             _dll_dirs.append(os.add_dll_directory(str(path)))
 
 
 def load_native():
-    """Import the N01 extension after the curated DLL directories are in place."""
+    """Import the extension using the existing matching Release runtime."""
     global _native
     if _native is not None:
         return _native
