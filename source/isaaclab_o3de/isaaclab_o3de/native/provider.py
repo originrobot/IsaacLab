@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+from time import perf_counter_ns
 from dataclasses import dataclass
 from typing import Any
 
@@ -66,6 +67,7 @@ class NativeSceneBinding:
     """
 
     def __init__(self, provider: SceneDataProvider, objects: list[dict]):
+        self.last_observation: dict = {}
         self._provider = provider
         self._layout = tuple(provider.backend.transform_paths)
         if len(set(self._layout)) != len(self._layout) or len(self._layout) != provider.transform_count:
@@ -97,6 +99,7 @@ class NativeSceneBinding:
 
     def snapshot(self, paths: list[str] | None = None) -> NativePoseFrame:
         """Copy all or selected mapped poses; rejected batches cannot affect native state."""
+        observation_start = perf_counter_ns()
         if tuple(self._provider.backend.transform_paths) != self._layout:
             raise RuntimeError("provider layout changed; create a new scene binding")
         selected = self.paths if paths is None else tuple(paths)
@@ -106,10 +109,13 @@ class NativeSceneBinding:
             raise ValueError("unknown requested object path")
         selected = tuple(sorted(selected))
         output = SceneDataFormat.Transform()
+        provider_start = perf_counter_ns()
         if not self._provider.get_transforms(output, allow_passthrough=True):
             raise RuntimeError("provider did not publish supported transforms")
         timestamp = self._provider.backend.transforms_timestamp
+        numpy_start = perf_counter_ns()
         source = output.transforms.numpy()
+        packing_start = perf_counter_ns()
         if source.shape != (len(self._layout), 7) or tuple(self._provider.backend.transform_paths) != self._layout:
             raise RuntimeError("provider publication layout changed while sampling")
         rows = np.array([self._rows[path] for path in selected], dtype=np.intp)
@@ -119,10 +125,26 @@ class NativeSceneBinding:
         norms = np.sum(poses[:, 3:].astype(np.float64) ** 2, axis=1)
         if np.any(np.abs(norms - 1.0) > 1.0e-4):
             raise ValueError("published quaternion must be unit length; normalization is not implicit")
-        return NativePoseFrame(
+        frame = NativePoseFrame(
             paths=selected,
             ids=np.array([self._ids[path] for path in selected], dtype=np.int64),
             positions=np.array(poses[:, :3], dtype=np.float32, order="C", copy=True),
             quaternions=np.array(poses[:, 3:], dtype=np.float32, order="C", copy=True),
             provider_timestamp=timestamp,
         )
+        packing_end = perf_counter_ns()
+        self.last_observation = {
+            "total_ns": packing_end - observation_start,
+            "provider_get_ns": numpy_start - provider_start,
+            "numpy_boundary_ns": packing_start - numpy_start,
+            "packing_validation_ns": packing_end - packing_start,
+            "device": str(output.transforms.device),
+            "source_numpy_bytes": source.nbytes,
+            "gather_copy_bytes": poses.nbytes,
+            "output_copy_bytes": frame.positions.nbytes + frame.quaternions.nbytes,
+            "output_bytes": frame.ids.nbytes + frame.positions.nbytes + frame.quaternions.nbytes,
+            # rows, gathered poses, IDs, positions, quaternions; validation temporaries excluded.
+            "known_array_allocations": 5,
+            "allocation_total_unmeasured": True,
+        }
+        return frame
