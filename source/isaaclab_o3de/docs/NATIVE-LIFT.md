@@ -40,3 +40,46 @@ File-only check (no native module import or host):
 Shorter finite run: add `-MaxSteps 120`. If local PowerShell policy disallows this file, the script does not change that policy; have the policy reviewed rather than changing system settings automatically.
 
 Exit codes: 0 = requested finite run completed (or file-only check passed); 2 = Python input/preflight or script path/start error; 1 = runtime/cleanup/PowerShell runtime failure (PowerShell parameter binding also returns 1); 124 = budget expired; 130 = Python interruption. PowerShell/console termination can have its own nonzero host exit status. The previous engine shutdown resource-assertion limitation remains open; a window disappearing alone is not proof of graceful resource release or GPU completion.
+
+
+## Bounded state PPO candidate (T-9)
+
+`..\..\..\scripts\reinforcement_learning\start_native_lift_training.ps1` uses the original
+RSL-RL train/play backends, the original Lift PPO/state task and Newton MJWarp. The native
+viewer is display-only; the 64 geometry/pose points are state observations, not camera pixels.
+Only this existing 4env Lift mapping is supported. No camera/video/F01, external Game, transport
+fallback, installs or native rebuilds. The existing random daily entry remains unchanged.
+
+```powershell
+& 'C:\Users\cloud.jin\Workspace\IsaacLab\scripts\reinforcement_learning\start_native_lift_training.ps1'
+# Explicit local trusted checkpoint required for Play or Resume:
+# & $script -Mode Play -Checkpoint $checkpoint -PlaySteps 64
+# & $script -Mode Resume -Checkpoint $checkpoint -Iterations 12
+```
+
+Default Train: 4env, 2 PPO iterations =64 vector steps, seed42, cuda:0, local TensorBoard.
+Train/Play 165s cooperative /180s hard; Resume 270/300. Iterations1..12, play steps1..330;
+never unlimited. Logs and independently preserved boundary arrays/states are under
+Workspace\tmp\native-lift-training. Successful training writes its normal checkpoint under
+IsaacLab\logs\rsl_rl\lift_franka. Missing assets/dependencies or viewer removal fail closed.
+Normal completion closes the owned host and returns0; timeout124, interruption130, other
+errors nonzero. Ctrl+C interrupts and cleans only owned children; hard termination is not
+graceful resource-release evidence. The task registration/legacy defaults are not overwritten.
+
+The optional `on_rsl_runner_event` wrapper callback only observes constructed/loaded/final
+runner states; no runner/algorithm replacement. Exact normalizer, optimizer and iteration
+loading is checked; inference uses --train_env_cfg to avoid play-mode task changes. The
+existing play backend still exports JIT/ONNX. The checkpoint is not a complete physics/RNG/
+reset-bank/ADR snapshot. RSL5.5.1 saves the last iteration index: train2 saves iter1, loading
+iter1 and executing12 more loops saves iter12, not iter13. No convergence is claimed.
+
+Status: A/B/C each passed exactly once on 2026-11-25 (Asia/Shanghai):
+A train2/64 steps; B load/play64; C resume12/384. Held actual Python OS rc0 each,
+normal host close, no forced cleanup. Actor/critic weights changed, optimizer steps
+40 -> loaded40 ->280, actor normalizer count256 ->loaded256 ->1792. C observed
+3 timeouts and6 episode resets with the original360-step limit unchanged. No image
+was captured, so visual appearance is NOT accepted. This is an engineering smoke,
+not evidence that the policy has converged. Detailed immutable evidence is at
+Workspace\tmp\t9-native-state-training-20261125-1533 (A/B/C results, original
+state tensors, source/actual pose arrays and hashes). The native runtime files used
+by these runs are unchanged; only this documentation was updated afterward.

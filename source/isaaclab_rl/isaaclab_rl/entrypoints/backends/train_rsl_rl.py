@@ -182,6 +182,10 @@ def _run(args_cli: argparse.Namespace) -> None:
             if args_cli.deterministic:
                 configure_seed(env_cfg.seed, torch_deterministic=True)
 
+            observer = (env.env.get_wrapper_attr("on_rsl_runner_event")
+                        if getattr(env.env, "has_wrapper_attr", lambda _: False)("on_rsl_runner_event") else None)
+            if observer is not None:
+                observer("initialized", runner)
             runner.add_git_repo_to_log(__file__)
             if resume_path is not None:
                 logger.info(f"Loading model checkpoint from: {resume_path}")
@@ -193,6 +197,8 @@ def _run(args_cli: argparse.Namespace) -> None:
                     ),
                     map_location=agent_cfg.device,
                 )
+                if observer is not None:
+                    observer("loaded", runner)
             dump_train_configs(rank_dir, env_cfg, agent_cfg)
 
             if agent_cfg.logger == "wandb":
@@ -204,6 +210,8 @@ def _run(args_cli: argparse.Namespace) -> None:
                     num_learning_iterations=agent_cfg.max_iterations,
                     init_at_random_ep_len=agent_cfg.init_at_random_ep_len,
                 )
+                if observer is not None:
+                    observer("finished", runner)
                 print(f"Training time: {round(time.time() - start_time, 2)} seconds")
                 # the RL library creates the process group but never destroys it, which torch warns about at exit
                 if dist.is_initialized():
