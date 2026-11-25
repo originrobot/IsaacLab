@@ -64,6 +64,9 @@ class O3DEBackendCfg(VisualizerBackendCfg):
     native_objects: list[dict] = []
     """Explicit provider paths and cached visual products; see NativeSceneBinding."""
 
+    native_auto_mapping: bool = False
+    """Opt-in complete provider/clone-source binding through existing export resources."""
+
     native_mapping_path: str | None = None
     """Existing Lift clone-source manifest; exclusive with explicit ``native_objects``."""
 

@@ -137,7 +137,7 @@ class NativeTrainingTests(unittest.TestCase):
             m._session = None
 
     def test_real_powershell_tracks_actual_venv_child_without_starting_host(self):
-        script = Path(__file__).resolve().parents[3] / "scripts/reinforcement_learning/start_native_lift_training.ps1"
+        script = Path(__file__).resolve().parents[3] / "scripts/reinforcement_learning/start_native_training.ps1"
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[4] / "tmp") as tmp:
             stub = Path(tmp) / "native_supervisor_offline_stub.py"
             stub.write_text(r"""
@@ -164,7 +164,7 @@ $env:PYTHONPATH = 'STUBDIR'
 function Start-Process {
     param($FilePath, $ArgumentList, $WorkingDirectory, [switch]$NoNewWindow, [switch]$PassThru,
           $RedirectStandardOutput, $RedirectStandardError)
-    if ($ArgumentList[2] -ne 'isaaclab_o3de.native.train_lift') { throw 'Unexpected offline launch target' }
+    if ($ArgumentList[2] -ne 'isaaclab_o3de.native.train_native') { throw 'Unexpected offline launch target' }
     $ArgumentList[2] = 'native_supervisor_offline_stub'
     Microsoft.PowerShell.Management\Start-Process -FilePath $FilePath -ArgumentList $ArgumentList `
         -WorkingDirectory $WorkingDirectory -NoNewWindow -PassThru `
@@ -181,14 +181,14 @@ exit 0
             self.assertIn("actual owned Python PID=", result.stdout)
 
     def test_powershell_file_starts_with_a_real_comment_not_mojibake_bom(self):
-        p = Path(__file__).resolve().parents[3] / "scripts/reinforcement_learning/start_native_lift_training.ps1"
+        p = Path(__file__).resolve().parents[3] / "scripts/reinforcement_learning/start_native_training.ps1"
         self.assertTrue(p.read_text(encoding="utf-8-sig").startswith("#"), "UTF-8 BOM must not become cp1252 text")
 
     def test_supervisor_script_is_present_bounded_and_native_only(self):
-        p = Path(__file__).resolve().parents[3] / "scripts/reinforcement_learning/start_native_lift_training.ps1"
+        p = Path(__file__).resolve().parents[3] / "scripts/reinforcement_learning/start_native_training.ps1"
         self.assertTrue(p.is_file(), "finite user-facing native RL supervisor is required")
         text = p.read_text(encoding="utf-8-sig")
-        for value in ("ValidateSet(4)", "ValidateRange(1, 12)", "165", "180", "270", "300", "isaaclab_o3de.native.train_lift", "worker-ack.json", "supervisor.json"):
+        for value in ("ValidateSet(4)", "ValidateRange(1, 12)", "165", "180", "270", "300", "isaaclab_o3de.native.train_native", "worker-ack.json", "supervisor.json"):
             self.assertIn(value,text)
         self.assertNotIn("owned_processes_finished=$true", text)
         for value in ("GameLauncher.exe", "Stop-Process", "run_batch", "EvidenceTaskVisualizer", "pip install"):

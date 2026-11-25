@@ -53,13 +53,18 @@ class NativeO3DEVisualizer(BaseVisualizer):
             or any(not isinstance(camera, PerspectiveCameraCfg) for camera in cameras)
         ):
             raise ValueError("N03 native camera observations/views are not supported")
-        if self.cfg.backend.native_mapping_path and self.cfg.backend.native_objects:
-            raise ValueError("select exactly one of native_mapping_path and native_objects")
+        if sum(bool(x) for x in (self.cfg.backend.native_auto_mapping,self.cfg.backend.native_mapping_path,self.cfg.backend.native_objects))>1:
+            raise ValueError("select exactly one mapping source: native_auto_mapping, native_mapping_path, native_objects")
         try:
             super().initialize(sim, cameras=cameras)
             backend = self.cfg.backend
             objects = backend.native_objects
-            if backend.native_mapping_path:
+            if backend.native_auto_mapping:
+                from isaaclab_o3de.native.asset_catalog import build_auto_objects
+                project=Path(backend.o3de_project_path or DEFAULT_PROJECT)
+                provider=sim.get_scene_data_provider()
+                objects,self.mapping_proof=build_auto_objects(provider,sim.stage,provider.num_envs,project,sim.get_clone_plan())
+            elif backend.native_mapping_path:
                 from .clone_source_visuals import build_objects
 
                 project = Path(backend.o3de_project_path or DEFAULT_PROJECT)

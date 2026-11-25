@@ -1,0 +1,193 @@
+"""Read-only joins from authored USD geometry to existing local export products."""
+from __future__ import annotations
+import hashlib
+import json
+from pathlib import Path
+import struct
+import numpy as np
+
+class MappingError(ValueError):
+    pass
+
+def sha(path):return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+def triangle_digest(triangles):
+    a=np.asarray(triangles,dtype=np.float32).reshape(-1,3,3).copy()
+    if not len(a) or not np.isfinite(a).all():raise MappingError("empty/non-finite triangle geometry")
+    a[a==0]=0
+    rows=[]
+    for tri in a:rows.append(tuple(sorted(tuple(float(x) for x in v) for v in tri)))
+    return hashlib.sha256(np.asarray(sorted(rows),dtype="<f4").tobytes()).hexdigest()
+
+def glb_triangles(path):
+    b=path.read_bytes()
+    if len(b)>64*1024*1024 or b[:4]!=b"glTF" or struct.unpack_from("<I",b,4)[0]!=2:raise MappingError("unsupported GLB: "+str(path))
+    pos=12;doc=None;binary=None
+    while pos<len(b):
+        n,kind=struct.unpack_from("<II",b,pos);payload=b[pos+8:pos+8+n];pos+=8+n
+        if kind==0x4e4f534a:doc=json.loads(payload)
+        elif kind==0x004e4942:binary=payload
+    if doc is None or binary is None or len(doc["meshes"])!=1:raise MappingError("only single-mesh local GLB exports are supported")
+    for node in doc.get("nodes",[]):
+        if any(k in node for k in ("matrix","translation","rotation","scale")):raise MappingError("GLB node transforms require an unsupported importer")
+    def accessor(i):
+        a=doc["accessors"][i];v=doc["bufferViews"][a["bufferView"]]
+        if a.get("sparse") or v.get("buffer",0)!=0:raise MappingError("unsupported sparse/external GLB accessor")
+        dtype={5121:"u1",5123:"<u2",5125:"<u4",5126:"<f4"}[a["componentType"]]
+        width={"SCALAR":1,"VEC3":3}[a["type"]];item=np.dtype(dtype).itemsize
+        return np.ndarray((a["count"],width),dtype=dtype,buffer=binary,
+            offset=v.get("byteOffset",0)+a.get("byteOffset",0),strides=(v.get("byteStride",width*item),item)).copy()
+    triangles=[]
+    for primitive in doc["meshes"][0]["primitives"]:
+        if primitive.get("mode",4)!=4:raise MappingError("non-triangle export")
+        points=accessor(primitive["attributes"]["POSITION"])
+        # The existing v2 export and O3DE import matrices are both (-x,z,y).
+        points=points[:,[0,2,1]].copy();points[:,0]*=-1
+        indices=accessor(primitive["indices"]).ravel() if "indices" in primitive else np.arange(len(points))
+        triangles.append(points[indices].reshape(-1,3,3))
+    return np.concatenate(triangles),doc
+
+def cube_matches(triangles,size):
+    a=np.asarray(triangles,dtype=np.float32).reshape(-1,3,3);half=np.float32(size/2)
+    if a.shape!=(12,3,3) or not np.all(np.isin(a,[-half,half])):return False
+    if len({tuple(sorted(tuple(v) for v in t)) for t in a})!=12:return False
+    for axis in range(3):
+        for side in (-half,half):
+            face=a[np.all(a[:,:,axis]==side,axis=1)]
+            if len(face)!=2 or len({tuple(v) for t in face for v in t})!=4:return False
+    return True
+
+def usd_triangles(prim):
+    from pxr import UsdGeom
+    mesh=UsdGeom.Mesh(prim)
+    if mesh.GetHoleIndicesAttr().Get():raise MappingError("mesh holes not supported: "+str(prim.GetPath()))
+    points=np.asarray(mesh.GetPointsAttr().Get(),dtype=np.float32)
+    counts=list(mesh.GetFaceVertexCountsAttr().Get());indices=list(mesh.GetFaceVertexIndicesAttr().Get());out=[];start=0
+    for n in counts:
+        face=indices[start:start+n];start+=n
+        for k in range(1,n-1):out.append(points[[face[0],face[k],face[k+1]]])
+    return np.asarray(out,dtype=np.float32)
+
+def visible_geometry(prim):
+    from pxr import UsdGeom
+    if prim.GetTypeName() not in ("Mesh","Cube","Sphere","Capsule","Cylinder","Cone","Plane"):return False
+    image=UsdGeom.Imageable(prim)
+    return image.ComputeVisibility()!="invisible" and image.ComputePurpose() in ("default","render")
+
+class AssetCatalog:
+    def __init__(self,project):
+        self.project=Path(project).resolve();self.by_source={};self.records=[];self._geometry={};self._source_layers={}
+        for file in sorted((self.project/"mappings_v2.7").glob("*.json")):
+            m=json.loads(file.read_text(encoding="utf-8-sig"))
+            if m.get("mapping_version")!=2 or m.get("units")!="meters" or m.get("quat_order")!="xyzw" or m.get("gltf_axis_conversion")!="zup_to_gltf_negx_z_y__o3de_net_identity":continue
+            if m.get("source",{}).get("generator")!="isaaclab_o3de.scene_import.kit_manifest":continue
+            assets={a["mesh_asset_id"]:a for a in m["mesh_assets"]};visuals=[]
+            for robot in m.get("robots",[]):
+                for link in robot["links"]:visuals+=link["visuals"]
+            for obj in m.get("static_objects",[])+m.get("dynamic_objects",[]):
+                visuals+=obj["visuals"]
+                for vv in obj.get("env_visuals",{}).values():visuals+=vv
+            for visual in visuals:
+                a=assets[visual["mesh_asset_id"]];product=a.get("o3de_product","")
+                if not product.endswith(".glb.azmodel") or any(x in ("", ".", "..") for x in product.split("/")) or "\\" in product or ":" in product:raise MappingError("unsafe/unsupported cached product: "+product)
+                cache=self.project/"Cache/pc"/product;glb=self.project/product.removesuffix(".azmodel")
+                if not cache.is_file() or not glb.is_file():continue
+                r=dict(manifest=str(file),manifest_sha256=sha(file),export_source=visual["prim_path"],asset_id=a["mesh_asset_id"],export_hash=a["content_hash"],product=product,
+                    glb=str(glb),implicit=a.get("implicit"),src_points=a.get("src_points"),src_faces=a.get("src_faces"))
+                self.records.append(r);self.by_source.setdefault(visual["prim_path"],[]).append(r)
+        if not self.records:raise MappingError("no existing local export catalog/products; no export/download/fallback attempted")
+
+    def geometry(self,record):
+        glb=Path(record["glb"])
+        if glb not in self._geometry:
+            triangles,doc=glb_triangles(glb)
+            self._geometry[glb]=dict(triangles=triangles,triangle_sha256=triangle_digest(triangles),
+                material_signature=json.dumps(doc.get("materials",[]),sort_keys=True),glb_sha256=sha(glb),
+                product_sha256=sha(self.project/"Cache/pc"/record["product"]))
+        return self._geometry[glb]
+
+    def preview_cube(self,size):
+        if not any(cube_matches(self.geometry(r)["triangles"],size) for r in self.records if r["implicit"]=="Cube"):raise MappingError(f"unsupported procedural geometry Cube size={size}: no exact existing export; asset export is not automatic")
+
+    def preview_mesh(self,spawn):
+        import trimesh
+        from isaaclab.sim.spawners.meshes.meshes import _axis_transform,_refine_surface_mesh
+        name=type(spawn).__name__
+        if name=="MeshCuboidCfg":mesh=trimesh.creation.box(spawn.size)
+        elif name=="MeshSphereCfg":mesh=trimesh.creation.uv_sphere(radius=spawn.radius)
+        elif name=="MeshCapsuleCfg":mesh=trimesh.creation.capsule(radius=spawn.radius,height=spawn.height,transform=_axis_transform(spawn.axis))
+        elif name=="MeshCylinderCfg":mesh=trimesh.creation.cylinder(radius=spawn.radius,height=spawn.height,transform=_axis_transform(spawn.axis))
+        elif name=="MeshConeCfg":mesh=trimesh.creation.cone(radius=spawn.radius,height=spawn.height,transform=_axis_transform(spawn.axis))
+        else:raise MappingError("unsupported procedural geometry "+name)
+        mesh=_refine_surface_mesh(mesh,spawn)
+        digest=triangle_digest(np.asarray(mesh.vertices,dtype=np.float32)[mesh.faces])
+        matches=[r for r in self.records if r["implicit"] is None and r["src_points"]==len(mesh.vertices) and r["src_faces"]==len(mesh.faces) and self.geometry(r)["triangle_sha256"]==digest]
+        if not matches:raise MappingError("procedural geometry has no exact existing exported mesh: "+name)
+        return dict(geometry=name,triangle_sha256=digest,binding_pending_runtime=True)
+
+    def composition_identities(self,prim):
+        """Follow Pcp's actual namespace maps, including non-authoring reference nodes."""
+        target=prim.GetPath();identities={str(target),*(str(s.path) for s in prim.GetPrimStack())};arcs=[]
+        pending=[prim.GetPrimIndex().rootNode]
+        while pending:
+            node=pending.pop();pending.extend(reversed(node.children))
+            mapped=node.mapToRoot.MapTargetToSource(target)
+            if mapped.isEmpty or node.mapToRoot.MapSourceToTarget(mapped)!=target:continue
+            layer=node.layerStack.identifier.rootLayer;record=dict(source_path=str(mapped),target_path=str(target),
+                arc_type=str(node.arcType),namespace_map=str(node.mapToRoot),source_layer=layer.identifier,roundtrip_verified=True)
+            if layer.realPath:
+                file=Path(layer.realPath).resolve();workspace=Path(__file__).resolve().parents[5]
+                if not file.is_relative_to(workspace) or not file.is_file():raise MappingError("composition source outside existing Workspace or missing: "+str(file))
+                st=file.stat();stamp=(st.st_size,st.st_mtime_ns)
+                if file not in self._source_layers:self._source_layers[file]=(stamp,sha(file))
+                if self._source_layers[file][0]!=stamp:raise MappingError("USD composition source changed while binding: "+str(file))
+                record["source_layer_sha256"]=self._source_layers[file][1]
+            identities.add(str(mapped));arcs.append(record)
+        return identities,arcs
+
+    def match(self,prim):
+        from pxr import UsdGeom
+        identities,arcs=self.composition_identities(prim)
+        candidates={}
+        for identity in identities:
+            for r in self.by_source.get(identity,[]):candidates[(r["product"],r["export_source"])]=r
+        kind=prim.GetTypeName();digest=triangle_digest(usd_triangles(prim)) if kind=="Mesh" else None
+        matched=[]
+        for record in candidates.values():
+            r=record|self.geometry(record)
+            valid=r["triangle_sha256"]==digest if kind=="Mesh" else cube_matches(r["triangles"],float(UsdGeom.Cube(prim).GetSizeAttr().Get())) if kind=="Cube" else False
+            if valid:matched.append(r)
+        if not matched:raise MappingError(f"unmapped/unsupported geometry {prim.GetPath()} type={kind}; authored identities={sorted(identities)}; require exact existing export and cached product")
+        equivalence={(r["export_hash"],r["material_signature"]) for r in matched}
+        if len(equivalence)!=1:raise MappingError("ambiguous exported geometry/material identities: "+str(prim.GetPath()))
+        r=sorted(matched,key=lambda x:(x["product"],x["manifest"]))[0]
+        if sha(r["glb"])!=r["glb_sha256"] or sha(self.project/"Cache/pc"/r["product"])!=r["product_sha256"]:raise MappingError("export/product changed during preflight/binding")
+        return {k:v for k,v in r.items() if k not in ("triangles","material_signature")}|dict(geometry_verified=True,usd_path=str(prim.GetPath()),authored_identities=sorted(identities),composition_arcs=arcs)
+
+def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
+    from pxr import Usd,UsdGeom
+    from isaaclab_o3de.visualizers.clone_source_visuals import resolve_published_body_source,decompose
+    if plan is None or len(plan.topology.world_prototype_layout)!=env_count:raise MappingError("official clone plan/world count required")
+    paths=list(provider.backend.transform_paths)
+    if not paths or len(paths)!=len(set(paths)):raise MappingError("nonempty unique provider layout required")
+    resolutions={p:resolve_published_body_source(plan,p) for p in paths}
+    sources={r.source_path for r in resolutions.values()};catalog=catalog or AssetCatalog(project);cache=UsdGeom.XformCache();bound={};objects=[];proof=[]
+    for path,r in resolutions.items():
+        body=stage.GetPrimAtPath(r.source_path)
+        if not body:raise MappingError("missing official authored body: "+r.source_path)
+        if r.source_path not in bound:
+            visuals=[];evidence=[]
+            for prim in Usd.PrimRange(body,Usd.TraverseInstanceProxies()):
+                if not visible_geometry(prim):continue
+                owner=prim
+                while owner and str(owner.GetPath()) not in sources:owner=owner.GetParent()
+                if not owner or str(owner.GetPath())!=r.source_path:continue
+                match=catalog.match(prim);local,_=cache.ComputeRelativeTransform(prim,body)
+                visuals.append(dict(product=match["product"],**decompose(local)))
+                evidence.append(match|dict(local_rows=[[float(x) for x in row] for row in local]))
+            if not visuals:raise MappingError("published body has no supported visible export; refusing omission: "+path)
+            bound[r.source_path]=(visuals,evidence)
+        visuals,evidence=bound[r.source_path]
+        objects.append(dict(path=path,visuals=visuals));proof.append(dict(path=path,source_path=r.source_path,source_root=r.source_root,env_id=r.env_id,visuals=evidence))
+    if {x["path"] for x in objects}!=set(paths):raise MappingError("incomplete provider mapping")
+    return objects,proof

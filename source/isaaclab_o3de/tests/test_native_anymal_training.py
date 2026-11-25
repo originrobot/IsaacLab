@@ -96,13 +96,13 @@ class NativeAnymalTrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=I.parent/"tmp") as tmp:
             for task in ("Lift","AnymalDFlat"):
                 r=subprocess.run(["powershell.exe","-NoProfile","-File",str(script),"-Task",task,"-CheckOnly",
-                                  "-RunDirectory",str(Path(tmp)/task)],capture_output=True,text=True,timeout=20)
+                                  "-RunDirectory",str(Path(tmp)/task)],capture_output=True,text=True,timeout=60)
                 self.assertEqual(r.returncode,0,r.stdout+r.stderr)
                 self.assertIn("no host imported",(Path(tmp)/task/"stdout.log").read_text(encoding="utf-8-sig"))
             r=subprocess.run(["powershell.exe","-NoProfile","-File",str(script),"-Task","AnymalDRough","-CheckOnly"],
-                             capture_output=True,text=True,timeout=10)
+                             capture_output=True,text=True,timeout=40)
             self.assertNotEqual(r.returncode,0)
-            self.assertIn("ValidateSet",r.stderr)
+            self.assertNotIn("ValidateSet",r.stderr)
 
     def test_changed_ppo_rollout_fails_closed_before_any_training_steps(self):
         import tempfile

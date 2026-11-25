@@ -116,11 +116,13 @@ class BoundedNativeLiftEnv(gym.Wrapper):
 
 
 class LiftSession:
-    def __init__(self,args,paths,deadline,result):
+    def __init__(self,args,paths,deadline,result,task=None):
         self.args,self.paths,self.deadline,self.result=args,paths,deadline,result
         self.run_dir=args.run_dir
-        from .train_lift import task_spec
-        self.task=task_spec(getattr(args,"task","Lift"))
+        if task is None:
+            from .train_lift import task_spec
+            task=task_spec(getattr(args,"task","Lift"))
+        self.task=task
         steps=args.play_steps if args.mode=="Play" else args.iterations*self.task.rollout
         self.gate=StepGate(steps,deadline,play=args.mode=="Play")
         self.env=self.viz=self.native=None
@@ -154,10 +156,11 @@ class LiftSession:
         if self.native.pid()!=os.getpid() or not self.native.scene_ready() or not self.healthy():
             raise RuntimeError("same-process native host identity/readiness failed")
         self.objects=self.viz.scene_info["objects"]
-        if len(self.objects)!=self.task.objects:
+        self.object_count=len(self.objects)
+        if self.task.objects is not None and self.object_count!=self.task.objects:
             raise RuntimeError(f"expected the complete 4env/{self.task.objects}-object {self.task.base} mapping")
         proof=self.viz.mapping_proof
-        if len(proof)!=self.task.objects:
+        if len(proof)!=self.object_count or {p["path"] for p in proof}!={o["path"] for o in self.objects}:
             raise RuntimeError("missing complete official clone-plan source proof")
         proof_file=self.run_dir/"mapping-proof.json"
         if proof_file.exists():raise RuntimeError("refusing to overwrite mapping proof")
@@ -169,7 +172,7 @@ class LiftSession:
         console=json.loads(self.native.remote_console(False))
         if console.get("after_enabled") is not False or console.get("after_started") is not False:
             raise RuntimeError("RemoteConsole is not disabled")
-        self.result.update(phase="running",native_pid=self.native.pid(),objects=self.task.objects,remote_console=console,
+        self.result.update(phase="running",native_pid=self.native.pid(),objects=self.object_count,remote_console=console,
                            module=str(self.native.__file__),runtime=str(self.paths.runtime))
         write_summary(self.run_dir,self.result)
         print("Native RL ready: "+json.dumps(self.result),flush=True)
@@ -189,7 +192,7 @@ class LiftSession:
             if not torch.isfinite(item).all(): raise ValueError("non-finite observation/reward")
         cpu_state(extras)
         receipt=self.viz.last_tick
-        if not receipt or receipt["last_applied_frame_id"]<=self.previous_frame or receipt["applied_count"]!=self.task.objects:
+        if not receipt or receipt["last_applied_frame_id"]<=self.previous_frame or receipt["applied_count"]!=self.object_count:
             raise RuntimeError("native viewer did not apply a fresh complete provider frame")
         self.gate.after(self.healthy())
         self.previous_frame=receipt["last_applied_frame_id"]
@@ -203,7 +206,7 @@ class LiftSession:
         for key,values in (("episodes",done),("terminations",term),("timeouts",tout)):
             self.result[key]=[int(a+b) for a,b in zip(self.result[key],values)]
         self.pending_reset=bool(done.any())
-        self.result.update(completed_steps=n,last_frame=self.previous_frame,applied_count=self.task.objects)
+        self.result.update(completed_steps=n,last_frame=self.previous_frame,applied_count=self.object_count)
 
     def sample_pose(self,label):
         binding=self.viz._binding
