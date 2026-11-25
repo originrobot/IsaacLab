@@ -29,11 +29,37 @@ class ObservationTests(unittest.TestCase):
         with self.assertRaises(ValueError):binding.snapshot(paths=['/missing'])
         np.testing.assert_array_equal(backend.publication.transforms.numpy(),before)
 
+    def test_optional_source_observation_retains_cpu_materialization_without_new_readback(self):
+        backend = PublishedCpuBackend()
+        before = backend.publication.transforms.numpy().copy()
+        binding = binding_type()(SceneDataProvider(backend), [scene_object(P0), scene_object(P1)])
+        self.assertFalse(getattr(binding, 'capture_observation_source', True))
+        binding.snapshot()
+        self.assertIsNone(binding.last_observation_source)
+        binding.capture_observation_source = True
+        frame = binding.snapshot()
+        source = binding.last_observation_source
+        self.assertIsNotNone(source)
+        np.testing.assert_array_equal(source, before)
+        frame.positions.fill(77)
+        np.testing.assert_array_equal(source, before)
+        np.testing.assert_array_equal(backend.publication.transforms.numpy(), before)
+        binding.capture_observation_source = False
+        binding.snapshot()
+        self.assertIsNone(binding.last_observation_source)
+        binding.capture_observation_source = True
+        binding.snapshot()
+        with self.assertRaises(ValueError):
+            binding.snapshot(paths=['/missing'])
+        self.assertIsNone(binding.last_observation_source)
+
     @unittest.skipUnless(os.name=='nt','Windows existing native module')
     def test_closed_native_observation_schema_without_starting_host(self):
         from isaaclab_o3de.native import load_native
         native=load_native()
         self.assertFalse(native.is_open())
+        self.assertTrue(callable(getattr(native, 'runtime_metadata', None)))
+        with self.assertRaises(RuntimeError):native.runtime_metadata()
         tick=native.last_tick_receipt()
         for key in ['message_pump_ns','entity_update_ns','engine_tick_ns']:
             self.assertEqual(tick[key],0)

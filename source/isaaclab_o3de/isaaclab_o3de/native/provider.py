@@ -68,6 +68,10 @@ class NativeSceneBinding:
 
     def __init__(self, provider: SceneDataProvider, objects: list[dict]):
         self.last_observation: dict = {}
+        # Opt-in borrowed CPU publication for post-step audit; never another device readback.
+        # Observers must not mutate it. Its lifetime ends with the next snapshot attempt.
+        self.capture_observation_source = False
+        self.last_observation_source: np.ndarray | None = None
         self._provider = provider
         self._layout = tuple(provider.backend.transform_paths)
         if len(set(self._layout)) != len(self._layout) or len(self._layout) != provider.transform_count:
@@ -100,6 +104,7 @@ class NativeSceneBinding:
     def snapshot(self, paths: list[str] | None = None) -> NativePoseFrame:
         """Copy all or selected mapped poses; rejected batches cannot affect native state."""
         observation_start = perf_counter_ns()
+        self.last_observation_source = None
         if tuple(self._provider.backend.transform_paths) != self._layout:
             raise RuntimeError("provider layout changed; create a new scene binding")
         selected = self.paths if paths is None else tuple(paths)
@@ -147,4 +152,6 @@ class NativeSceneBinding:
             "known_array_allocations": 5,
             "allocation_total_unmeasured": True,
         }
+        if self.capture_observation_source:
+            self.last_observation_source = source
         return frame
