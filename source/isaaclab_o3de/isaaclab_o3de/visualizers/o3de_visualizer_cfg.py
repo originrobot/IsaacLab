@@ -64,6 +64,12 @@ class O3DEBackendCfg(VisualizerBackendCfg):
     native_objects: list[dict] = []
     """Explicit provider paths and cached visual products; see NativeSceneBinding."""
 
+    native_mapping_path: str | None = None
+    """Existing Lift clone-source manifest; exclusive with explicit ``native_objects``."""
+
+    native_disable_remote_console: bool = False
+    """Disable and verify RemoteConsole immediately after creating this owned native host."""
+
     native_log_path: str = ""
     """Optional host log directory. Does not change environment variables or DLL dependencies."""
 

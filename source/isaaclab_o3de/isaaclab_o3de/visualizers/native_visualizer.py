@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
@@ -51,9 +52,22 @@ class NativeO3DEVisualizer(BaseVisualizer):
             or any(not isinstance(camera, PerspectiveCameraCfg) for camera in cameras)
         ):
             raise ValueError("N03 native camera observations/views are not supported")
+        if self.cfg.backend.native_mapping_path and self.cfg.backend.native_objects:
+            raise ValueError("select exactly one of native_mapping_path and native_objects")
         try:
             super().initialize(sim, cameras=cameras)
-            self._binding = NativeSceneBinding(sim.get_scene_data_provider(), self.cfg.backend.native_objects)
+            backend = self.cfg.backend
+            objects = backend.native_objects
+            if backend.native_mapping_path:
+                from .clone_source_visuals import build_objects
+
+                project = Path(backend.o3de_project_path or DEFAULT_PROJECT)
+                mapping = json.loads(Path(backend.native_mapping_path).read_text(encoding="utf-8-sig"))
+                provider = sim.get_scene_data_provider()
+                objects, _ = build_objects(
+                    provider, sim.stage, mapping, provider.num_envs, project, plan=sim.get_clone_plan()
+                )
+            self._binding = NativeSceneBinding(sim.get_scene_data_provider(), objects)
             visible = None if self._env_ids is None else set(self._env_ids)
             self._visible_paths = []
             for path in self._binding.paths:
@@ -70,6 +84,10 @@ class NativeO3DEVisualizer(BaseVisualizer):
                 log_path=self.cfg.backend.native_log_path,
             )
             self._owns_host = True
+            if backend.native_disable_remote_console:
+                console = json.loads(self._native.remote_console(True))
+                if console.get("after_enabled") is not False or console.get("after_started") is not False:
+                    raise RuntimeError("owned native RemoteConsole did not disable")
             self.generation = self._native.load_mapped_scene(self._binding.scene_descriptor)
             for _ in range(300):
                 info = json.loads(self._native.get_mapped_scene())
