@@ -83,3 +83,60 @@ not evidence that the policy has converged. Detailed immutable evidence is at
 Workspace\tmp\t9-native-state-training-20261125-1533 (A/B/C results, original
 state tensors, source/actual pose arrays and hashes). The native runtime files used
 by these runs are unchanged; only this documentation was updated afterward.
+
+
+## Second state task: ANYmal-D Flat (T10)
+
+The same training entry accepts `-Task AnymalDFlat`; omitting it still selects Lift.
+This is the original `Isaac-Velocity-Flat-AnymalD`, RSL PPO and Newton MJWarp,
+registered through the viewer-only alias `Isaac-Velocity-Flat-AnymalD-O3DENative`.
+Only the viewer is replaced. No policy camera/image observations are introduced.
+The original Flat task removes the height scanner/height-scan observation itself;
+its proprioceptive policy observations, learned ANYdrive actuator, actions, rewards,
+contact/reset behavior and PPO configuration are not changed by this adapter.
+
+```powershell
+& 'C:\Users\cloud.jin\Workspace\IsaacLab\scripts\reinforcement_learning\start_native_lift_training.ps1' -Task AnymalDFlat
+```
+
+Defaults: Train, four environments, two new PPO iterations. ANYmal-D's original
+24-step rollout gives 48 vector steps / 192 environment transitions (Lift remains
+32 per rollout / 64 vector steps). The existing 165-second cooperative / 180-second
+hard limits include startup; no retry, install, asset export or fallback is attempted.
+The existing bounded `Iterations`/`PlaySteps` and explicit trusted checkpoint options
+remain available. T10 accepts at most one real two-iteration Train smoke; ANYmal-D
+Play/Resume and long learning/convergence are not claimed verified.
+
+The existing `rough_anymal.json` is a cache manifest, not a task substitution:
+only its ANYmal-D robot products are used (17 published bodies and 38 visual
+instances per environment, 68/152 across four). The original Flat plane stays
+unchanged in physics; rough-terrain mesh is NOT rendered or substituted. As for
+Lift, this native path renders the mapped published bodies, not all static USD,
+debug-command markers or an entire arbitrary task scene. All body identities and
+visual local transforms come from the official clone plan and authored USD source;
+missing/mismatched sources/products are fatal. Returned source proof is retained
+once in `mapping-proof.json`, and first/last raw provider and native pose arrays
+retain the existing no-normalization/no-writeback and 1e-4 matrix-error checks.
+
+Only Lift and this second task are supported, not all Isaac Lab tasks. Release
+module loading, same-process PID checks, disabled RemoteConsole, native-only policy,
+held actual Python process handles and owned-only cleanup are unchanged. No Game,
+7432 bridge, shared-memory transport, system-network changes or camera/F01 are used.
+No image means visual acceptance remains unverified; numeric pose agreement alone
+is not a claim about rendered appearance or convergence.
+
+### T10 acceptance (2026-11-25, Asia/Shanghai)
+
+One real attempt through this same PS entry completed at 16:38:48–16:39:29:
+4env, 2 original 24-step iterations, 48 vector steps / 192 environment transitions.
+Actual native PID13696, held OS rc0; all68 mapped body updates were fresh; first/last
+raw matrix max error8.51e-7 <=1e-4. Actor9/9 parameter tensors changed; optimizer
+step40; all recorded PPO losses/statistics finite. Official model_1.pt matches the
+actual final runner state; this is last-index1 after2 updates, not one iteration.
+Formal backend closed normally; no forced cleanup or target listeners after exit.
+52 native offline contracts and11 selected formal-RSL contracts passed.
+No episode/reset/timeout occurred and no screenshot was taken. ANYmal-D
+Play/Resume, locomotion quality, convergence, full static-scene display and pixels
+remain unverified. Existing learned-actuator Torch export/RNN-contiguity warnings
+were retained, not suppressed or "fixed" by changing the task/dependencies.
+Evidence: Workspace/tmp/t10-native-anymal-training-20261125-1626/REPORT.md.

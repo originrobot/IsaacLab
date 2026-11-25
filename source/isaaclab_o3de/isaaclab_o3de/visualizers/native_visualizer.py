@@ -43,6 +43,7 @@ class NativeO3DEVisualizer(BaseVisualizer):
         self.generation: int | None = None
         self.last_submit: dict | None = None
         self.last_tick: dict | None = None
+        self.mapping_proof: list[dict] = []
 
     def initialize(self, sim: SimulationContext, *, cameras: list) -> None:
         if self._is_initialized or self._is_closed:
@@ -64,7 +65,7 @@ class NativeO3DEVisualizer(BaseVisualizer):
                 project = Path(backend.o3de_project_path or DEFAULT_PROJECT)
                 mapping = json.loads(Path(backend.native_mapping_path).read_text(encoding="utf-8-sig"))
                 provider = sim.get_scene_data_provider()
-                objects, _ = build_objects(
+                objects, self.mapping_proof = build_objects(
                     provider, sim.stage, mapping, provider.num_envs, project, plan=sim.get_clone_plan()
                 )
             self._binding = NativeSceneBinding(sim.get_scene_data_provider(), objects)

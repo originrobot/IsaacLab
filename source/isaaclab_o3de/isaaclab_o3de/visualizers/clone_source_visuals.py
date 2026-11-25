@@ -181,6 +181,14 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
         raise SourceResolutionError("clone plan world count does not match env_count")
     assert mapping["mapping_version"] == 2 and mapping["units"] == "meters" and mapping["quat_order"] == "xyzw"
     assert mapping["gltf_axis_conversion"] == "zup_to_gltf_negx_z_y__o3de_net_identity"
+    scene = mapping.get("scene_id")
+    if scene == "lift_franka":
+        robot_prefix, bodies_per_env = "/panda", 13
+    elif scene == "rough_anymal":
+        # Reuse only the existing ANYmal-D robot products; no rough-terrain substitution.
+        robot_prefix, bodies_per_env = "/anymal", 17
+    else:
+        raise SourceResolutionError("native mapping supports only existing Lift and ANYmal-D robot products")
     assets = {a["mesh_asset_id"]: a for a in mapping["mesh_assets"]}
     robot = {x["link"]: x for x in mapping["robots"][0]["links"]}
     dynamics = {x["name"]: x for x in mapping["dynamic_objects"]}
@@ -211,9 +219,11 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
         if leaf in robot:
             root = resolved.source_root
             for spec in robot[leaf]["visuals"]:
-                prim = stage.GetPrimAtPath(root + spec["prim_path"].removeprefix("/panda"))
+                if not spec["prim_path"].startswith(robot_prefix + "/"):
+                    raise SourceResolutionError("visual is outside the authored robot root: " + spec["prim_path"])
+                prim = stage.GetPrimAtPath(root + spec["prim_path"].removeprefix(robot_prefix))
                 if not prim:
-                    raise SourceResolutionError("Franka visual not in clone source USD: " + spec["prim_path"])
+                    raise SourceResolutionError("robot visual not in clone source USD: " + spec["prim_path"])
                 local, _ = cache.ComputeRelativeTransform(prim, body)
                 asset = assets[spec["mesh_asset_id"]]
                 visual = dict(product=asset["o3de_product"], **decompose(local))
@@ -256,5 +266,5 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
                 raise SourceResolutionError("required existing model missing " + visual["product"])
         result.append(dict(path=path, visuals=visuals))
         proof.append(dict(path=path, source_path=resolved.source_path, env_id=resolved.env_id, visuals=evidence))
-    assert len(result) == 13 * env_count, (len(result), env_count)
+    assert len(result) == bodies_per_env * env_count, (len(result), env_count)
     return result, proof

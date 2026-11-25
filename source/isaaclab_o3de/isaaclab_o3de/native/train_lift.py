@@ -1,6 +1,8 @@
-"""Finite state-only Lift PPO through the existing unified RSL train/play backends."""
+"""Finite state-only Lift / ANYmal-D Flat PPO through the unchanged formal RSL backends."""
 from __future__ import annotations
 import argparse
+from dataclasses import dataclass, replace
+import importlib
 import json
 import os
 from pathlib import Path
@@ -8,7 +10,33 @@ import sys
 import time
 import traceback
 
-TASK="Isaac-Lift-Franka-O3DENative"
+@dataclass(frozen=True)
+class NativeTrainingTask:
+    base: str
+    alias: str
+    cfg: str
+    mapping: str
+    objects: int
+    rollout: int
+
+
+def task_spec(name="Lift"):
+    if name=="Lift":
+        return NativeTrainingTask("Isaac-Lift-Franka","Isaac-Lift-Franka-O3DENative",
+            "isaaclab_tasks.core.lift.config.franka.franka_env_cfg:FrankaLiftEnvCfg","lift_franka.json",52,32)
+    if name=="AnymalDFlat":
+        return NativeTrainingTask("Isaac-Velocity-Flat-AnymalD","Isaac-Velocity-Flat-AnymalD-O3DENative",
+            "isaaclab_tasks.core.velocity.config.anymal_d.flat_env_cfg:AnymalDFlatEnvCfg","rough_anymal.json",68,24)
+    raise ValueError("Only Lift and AnymalDFlat native training are supported")
+
+
+def resolve_training_paths(args):
+    from .launch_lift import resolve_paths, validate_paths
+    paths=resolve_paths(args)
+    return validate_paths(replace(paths,mapping=paths.project/"mappings_v2.7"/task_spec(args.task).mapping))
+
+
+TASK=task_spec().alias
 _session=None
 
 
@@ -17,6 +45,7 @@ def parse_args(argv=None):
     defaults=daily_args([])
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--mode",choices=("Train","Play","Resume"),default="Train")
+    p.add_argument("--task",choices=("Lift","AnymalDFlat"),default="Lift")
     p.add_argument("--num-envs",type=int,choices=(4,),default=4)
     p.add_argument("--iterations",type=int,choices=range(1,13),default=2,metavar="1..12")
     p.add_argument("--play-steps",type=int,choices=range(1,331),default=64,metavar="1..330")
@@ -48,24 +77,27 @@ def register_native_lift():
     import gymnasium as gym
     import isaaclab_tasks
     if _session is None:raise RuntimeError("native callback requires the owned finite session")
-    if TASK not in gym.registry:
-        base=gym.spec("Isaac-Lift-Franka")
+    task=getattr(_session,"task",task_spec())
+    if task.alias not in gym.registry:
+        base=gym.spec(task.base)
         kwargs=dict(base.kwargs)
         kwargs["env_cfg_entry_point"]="isaaclab_o3de.native.train_lift:native_env_cfg"
-        gym.register(id=TASK,entry_point="isaaclab_o3de.native.train_lift:make_env",
+        gym.register(id=task.alias,entry_point="isaaclab_o3de.native.train_lift:make_env",
                      disable_env_checker=True,kwargs=kwargs)
 
 
 def native_env_cfg():
-    from isaaclab_tasks.core.lift.config.franka.franka_env_cfg import FrankaLiftEnvCfg
     from isaaclab.visualizers import VisualizerCfg
     from isaaclab_o3de.visualizers import O3DEBackendCfg
     if _session is None:raise RuntimeError("native configuration requires the owned finite session")
-    cfg=FrankaLiftEnvCfg()
+    task=getattr(_session,"task",task_spec())
+    module,cls=task.cfg.split(":")
+    cfg=getattr(importlib.import_module(module),cls)()
     cfg.sim.visualizer_cfgs=[VisualizerCfg(backend=O3DEBackendCfg(mode="native",
         native_mapping_path=str(_session.paths.mapping),o3de_project_path=str(_session.paths.project),
         native_disable_remote_console=True,native_log_path=str(_session.run_dir/"native") if _session.run_dir else ""),
-        eye=(-2.25,0.,0.75),lookat=(0.,0.,0.45))]
+        eye=(-2.25,0.,0.75) if task.base=="Isaac-Lift-Franka" else (3.,-3.,2.),
+        lookat=(0.,0.,0.45))]
     return cfg
 
 
@@ -74,7 +106,7 @@ def make_env(cfg,**kwargs):
     from .lift_session import BoundedNativeLiftEnv
     if _session is None:raise RuntimeError("native environment requires the owned finite session")
     if cfg.scene.num_envs!=4 or type(cfg.sim.physics).__name__!="NewtonCfg" or type(cfg.sim.physics.solver_cfg).__name__!="MJWarpSolverCfg":
-        raise ValueError("only 4env Lift with the existing Newton MJWarp configuration is supported")
+        raise ValueError("only 4env Lift / ANYmal-D Flat with the original Newton MJWarp configuration is supported")
     env=ManagerBasedRLEnv(cfg=cfg,**kwargs)
     try:
         _session.attach(env)
@@ -86,15 +118,16 @@ def make_env(cfg,**kwargs):
 
 def main(argv=None):
     global _session
-    from .launch_lift import resolve_paths, await_supervisor, offline_native_policy, write_summary, check_deadline
+    from .launch_lift import await_supervisor, offline_native_policy, write_summary, check_deadline
     args=parse_args(argv)
     coop=270 if args.mode=="Resume" else 165
     deadline=time.monotonic()+min(coop,args.deadline_unix-time.time() if args.deadline_unix else coop)
-    result=dict(mode="native",configuration="release",task="Isaac-Lift-Franka",alias=TASK,action=args.mode,
+    task=task_spec(args.task)
+    result=dict(mode="native",configuration="release",task=task.base,alias=task.alias,action=args.mode,
                 pid=os.getpid(),num_envs=4,iterations=args.iterations,phase="preflight",closed=False)
     try:
         validate_request(args)
-        paths=resolve_paths(args)
+        paths=resolve_training_paths(args)
         if args.run_dir is not None:
             args.run_dir=args.run_dir.resolve()
             workspace=Path(__file__).resolve().parents[5]
@@ -126,7 +159,7 @@ def main(argv=None):
         own_context=True
         from isaaclab_rl.entrypoints.api import TrainingRequest,PlaybackRequest,train,play
         backend=("--external_callback","isaaclab_o3de.native.train_lift.register_native_lift")
-        common=dict(backend="rsl_rl",task=TASK,num_envs=4,seed=42,device="cuda:0",
+        common=dict(backend="rsl_rl",task=task.alias,num_envs=4,seed=42,device="cuda:0",
                     checkpoint=args.checkpoint,hydra_args=("physics=newton_mjwarp",))
         check_deadline(deadline)
         if args.mode=="Play":

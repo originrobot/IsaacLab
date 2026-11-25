@@ -119,7 +119,9 @@ class LiftSession:
     def __init__(self,args,paths,deadline,result):
         self.args,self.paths,self.deadline,self.result=args,paths,deadline,result
         self.run_dir=args.run_dir
-        steps=args.play_steps if args.mode=="Play" else args.iterations*32
+        from .train_lift import task_spec
+        self.task=task_spec(getattr(args,"task","Lift"))
+        steps=args.play_steps if args.mode=="Play" else args.iterations*self.task.rollout
         self.gate=StepGate(steps,deadline,play=args.mode=="Play")
         self.env=self.viz=self.native=None
         self.previous_frame=-1
@@ -152,15 +154,22 @@ class LiftSession:
         if self.native.pid()!=os.getpid() or not self.native.scene_ready() or not self.healthy():
             raise RuntimeError("same-process native host identity/readiness failed")
         self.objects=self.viz.scene_info["objects"]
-        if len(self.objects)!=52:
-            raise RuntimeError("only the existing 4env/52-object Lift mapping is supported")
+        if len(self.objects)!=self.task.objects:
+            raise RuntimeError(f"expected the complete 4env/{self.task.objects}-object {self.task.base} mapping")
+        proof=self.viz.mapping_proof
+        if len(proof)!=self.task.objects:
+            raise RuntimeError("missing complete official clone-plan source proof")
+        proof_file=self.run_dir/"mapping-proof.json"
+        if proof_file.exists():raise RuntimeError("refusing to overwrite mapping proof")
+        proof_file.write_text(json.dumps(proof,indent=2),encoding="utf-8")
+        self.result["mapping_proof"]={"path":str(proof_file),"sha256":hashlib.sha256(proof_file.read_bytes()).hexdigest(),"objects":len(proof)}
         self.ids=np.array([o["id"] for o in self.objects],dtype=np.int64)
         self.paths_order=[o["path"] for o in self.objects]
         self.viz._binding.capture_observation_source=True
         console=json.loads(self.native.remote_console(False))
         if console.get("after_enabled") is not False or console.get("after_started") is not False:
             raise RuntimeError("RemoteConsole is not disabled")
-        self.result.update(phase="running",native_pid=self.native.pid(),objects=52,remote_console=console,
+        self.result.update(phase="running",native_pid=self.native.pid(),objects=self.task.objects,remote_console=console,
                            module=str(self.native.__file__),runtime=str(self.paths.runtime))
         write_summary(self.run_dir,self.result)
         print("Native RL ready: "+json.dumps(self.result),flush=True)
@@ -180,7 +189,7 @@ class LiftSession:
             if not torch.isfinite(item).all(): raise ValueError("non-finite observation/reward")
         cpu_state(extras)
         receipt=self.viz.last_tick
-        if not receipt or receipt["last_applied_frame_id"]<=self.previous_frame or receipt["applied_count"]!=52:
+        if not receipt or receipt["last_applied_frame_id"]<=self.previous_frame or receipt["applied_count"]!=self.task.objects:
             raise RuntimeError("native viewer did not apply a fresh complete provider frame")
         self.gate.after(self.healthy())
         self.previous_frame=receipt["last_applied_frame_id"]
@@ -194,7 +203,7 @@ class LiftSession:
         for key,values in (("episodes",done),("terminations",term),("timeouts",tout)):
             self.result[key]=[int(a+b) for a,b in zip(self.result[key],values)]
         self.pending_reset=bool(done.any())
-        self.result.update(completed_steps=n,last_frame=self.previous_frame,applied_count=52)
+        self.result.update(completed_steps=n,last_frame=self.previous_frame,applied_count=self.task.objects)
 
     def sample_pose(self,label):
         binding=self.viz._binding
@@ -214,7 +223,7 @@ class LiftSession:
         self.result["pose_samples"].append(dict(label=label,step=self.gate.completed,error=error,
             source_sha256=hashlib.sha256(source.tobytes()).hexdigest(),actual_sha256=hashlib.sha256(actual.tobytes()).hexdigest(),
             source_unchanged=True,delta_from_first=delta,path=str(file)))
-        if label=="last" and delta<=1e-6: raise RuntimeError("native Lift source poses did not change")
+        if label=="last" and delta<=1e-6: raise RuntimeError("native task source poses did not change")
 
     def runner_event(self,event,runner):
         import torch
@@ -228,7 +237,11 @@ class LiftSession:
         if file.exists():raise RuntimeError("refusing to overwrite runner boundary evidence")
         torch.save(state,file)
         summary["path"]=str(file)
-        if event=="initialized":self.baseline=state
+        if event=="initialized":
+            if runner.cfg["num_steps_per_env"]!=self.task.rollout:
+                raise RuntimeError("original PPO rollout changed; finite session budget must be reviewed")
+            self.result["rollout_steps_per_env"]=runner.cfg["num_steps_per_env"]
+            self.baseline=state
         elif event=="loaded":
             if self.expected is None or any(state_digest(state[k])!=state_digest(v) for k,v in self.expected.items()):
                 raise RuntimeError("actual loaded actor/critic/normalizer/optimizer/iteration differ from checkpoint")

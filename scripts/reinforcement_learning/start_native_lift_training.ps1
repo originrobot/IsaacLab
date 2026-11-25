@@ -1,7 +1,8 @@
-﻿# Native-only bounded Lift PPO: original RSL train/play, existing Release, no fallback or installation.
+﻿# Native-only bounded Lift / ANYmal-D Flat PPO: original RSL, existing Release, no fallback or installation.
 [CmdletBinding()]
 param(
     [ValidateSet('Train', 'Play', 'Resume')][string]$Mode = 'Train',
+    [ValidateSet('Lift', 'AnymalDFlat')][string]$Task = 'Lift',
     [ValidateSet(4)][int]$NumEnvs = 4,
     [ValidateRange(1, 12)][int]$Iterations = 2,
     [ValidateRange(1, 330)][int]$PlaySteps = 64,
@@ -58,7 +59,7 @@ try {
     New-Item -ItemType Directory -Path $runDir -Force | Out-Null
     $epoch = [datetime]::SpecifyKind([datetime]'1970-01-01', [DateTimeKind]::Utc)
     $deadline = (([datetime]::UtcNow - $epoch).TotalSeconds + $cooperativeSeconds).ToString('R', [Globalization.CultureInfo]::InvariantCulture)
-    $arguments = @('-B', '-m', 'isaaclab_o3de.native.train_lift', '--mode', $Mode, '--num-envs', "$NumEnvs", '--iterations', "$Iterations", '--play-steps', "$PlaySteps",
+    $arguments = @('-B', '-m', 'isaaclab_o3de.native.train_lift', '--mode', $Mode, '--task', $Task, '--num-envs', "$NumEnvs", '--iterations', "$Iterations", '--play-steps', "$PlaySteps",
                    '--project-path', ('"' + $ProjectPath + '"'), '--asset-root', ('"' + $AssetRoot + '"'),
                    '--run-dir', ('"' + $runDir + '"'), '--deadline-unix', $deadline, '--launch-token', $launchToken)
     if ($Checkpoint) { $arguments += @('--checkpoint', ('"' + $Checkpoint + '"')) }
@@ -67,7 +68,7 @@ try {
     $process = Start-Process -FilePath $python -ArgumentList $arguments -WorkingDirectory $lab -NoNewWindow -PassThru `
         -RedirectStandardOutput (Join-Path $runDir 'stdout.log') -RedirectStandardError (Join-Path $runDir 'stderr.log')
     $null = $process.Handle
-    Write-Host "Native Lift venv launcher PID=$($process.Id); finite mode=$Mode iterations=$Iterations playSteps=$PlaySteps; logs=$runDir"
+    Write-Host "Native $Task venv launcher PID=$($process.Id); finite mode=$Mode iterations=$Iterations playSteps=$PlaySteps; logs=$runDir"
     $exitCode = 124
     while ($true) {
         if ($null -ne $workerProcess) {
@@ -112,7 +113,7 @@ try {
                 $ackTemporary = Join-Path $runDir 'worker-ack.json.tmp'
                 [IO.File]::WriteAllText($ackTemporary, $ack)
                 Move-Item -LiteralPath $ackTemporary -Destination (Join-Path $runDir 'worker-ack.json')
-                Write-Host "Native Lift actual owned Python PID=$($workerProcess.Id); supervisor hard=$hardSeconds cooperative=$cooperativeSeconds"
+                Write-Host "Native $Task actual owned Python PID=$($workerProcess.Id); supervisor hard=$hardSeconds cooperative=$cooperativeSeconds"
             } elseif ($process.WaitForExit(100)) {
                 $exitCode = $process.ExitCode
                 if ($exitCode -eq 0) { throw 'Python exited without the required actual-worker ownership handshake' }
