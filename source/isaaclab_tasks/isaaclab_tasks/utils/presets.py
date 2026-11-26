@@ -13,6 +13,7 @@ from isaaclab_visualizers.newton import NewtonGLBackendCfg, NewtonRTXBackendCfg
 from isaaclab_visualizers.rerun import RerunBackendCfg
 from isaaclab_visualizers.viser import ViserBackendCfg
 from isaaclab_o3de.visualizers import O3DEBackendCfg
+from isaaclab_o3de.renderers import O3DERendererCfg
 
 from isaaclab.renderers.renderer_cfg import RendererCfg
 from isaaclab.utils import configclass
@@ -32,6 +33,7 @@ class MultiBackendRendererCfg(PresetCfg):
     ovrtx: OVRTXRendererCfg = OVRTXRendererCfg()
     isaacsim_rtx: IsaacRtxRendererCfg = IsaacRtxRendererCfg()
     newton_renderer: NewtonWarpRendererCfg = NewtonWarpRendererCfg()
+    o3de: O3DERendererCfg = O3DERendererCfg()
     default: NewtonWarpRendererCfg = NewtonWarpRendererCfg()
 
 

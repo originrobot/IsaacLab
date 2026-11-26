@@ -1,0 +1,315 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Configuration for the O3DE RTX-standard renderer (Phase 1: cfg + Hydra only).
+
+This module does not implement :class:`O3DERenderer` and must not create or tick
+an O3DE NativeHost / Atom / Kit / Isaac Sim runtime.
+"""
+
+from __future__ import annotations
+
+from dataclasses import field
+from typing import Any, ClassVar, Literal
+
+import warp as wp
+
+from isaaclab.renderers import RenderBufferKind, RenderBufferSpec
+from isaaclab.renderers.renderer_cfg import RendererCfg
+from isaaclab.utils import configclass
+
+_SEGMENTATION_KINDS = {
+    RenderBufferKind.SEMANTIC_SEGMENTATION.value,
+    RenderBufferKind.INSTANCE_SEGMENTATION.value,
+    RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST.value,
+}
+
+_SEGMENTATION_FIELD_DEFAULTS: dict[str, Any] = {
+    "semantic_filter": "*:*",
+    "colorize_semantic_segmentation": True,
+    "colorize_instance_segmentation": True,
+    "colorize_instance_id_segmentation": True,
+    "semantic_segmentation_mapping": {},
+}
+
+_APERTURE_OFFSET_EPS = 1e-4
+
+
+def _is_unresolved_renderer_preset(renderer_cfg: object) -> bool:
+    """Return True when a camera still carries an unresolved renderer PresetCfg."""
+    if renderer_cfg is None:
+        return False
+    name = type(renderer_cfg).__name__
+    if name == "MultiBackendRendererCfg":
+        return True
+    try:
+        from isaaclab_tasks.utils.hydra import PresetCfg
+    except ImportError:
+        return False
+    return isinstance(renderer_cfg, PresetCfg)
+
+
+def _is_fisheye_spawn(spawn: object) -> bool:
+    """Return True when *spawn* is a FisheyeCameraCfg (import is optional)."""
+    if spawn is None:
+        return False
+    try:
+        from isaaclab.sim import FisheyeCameraCfg
+    except ImportError:
+        FisheyeCameraCfg = None  # type: ignore[misc, assignment]
+    if FisheyeCameraCfg is not None and isinstance(spawn, FisheyeCameraCfg):
+        return True
+    return type(spawn).__name__ == "FisheyeCameraCfg"
+
+
+def _distortion_is_requested(distortion: object) -> bool:
+    """Return True when a lens-distortion model is present and not a zero no-op."""
+    if distortion is None:
+        return False
+    apply = getattr(distortion, "apply_lens_distortion", True)
+    if apply:
+        return True
+    for name, value in vars(distortion).items():
+        if name.startswith("__"):
+            continue
+        if name in {"model", "apply_lens_distortion"}:
+            continue
+        if isinstance(value, (int, float)) and abs(float(value)) > 0.0:
+            return True
+    return False
+
+
+def assert_resolved_o3de_renderer_cfg(renderer_cfg: object) -> "O3DERendererCfg":
+    """Fail-closed if *renderer_cfg* is not a resolved :class:`O3DERendererCfg`."""
+    if renderer_cfg is None:
+        raise ValueError("CameraCfg.renderer_cfg is missing; refusing to start.")
+    if isinstance(renderer_cfg, O3DERendererCfg):
+        return renderer_cfg
+    if _is_unresolved_renderer_preset(renderer_cfg):
+        raise ValueError(
+            "CameraCfg.renderer_cfg is still an unresolved MultiBackendRendererCfg; "
+            "select renderer=o3de so the preset resolves to O3DERendererCfg."
+        )
+    raise ValueError(
+        "CameraCfg.renderer_cfg must be O3DERendererCfg after preset resolution, "
+        f"got {type(renderer_cfg).__name__}."
+    )
+
+
+@configclass
+class O3DERendererCfg(RendererCfg):
+    """Renderer configuration for the in-process O3DE RTX-standard backend.
+
+    Phase 1 declares only ``rgb`` / ``rgba``. The implementation class is referenced
+    by module string for a later task; this configuration must remain importable
+    without that class, and without Kit / ``isaacsim``.
+    """
+
+    class_type: type | str = "{DIR}.o3de_renderer:O3DERenderer"
+    """Renderer implementation class (not implemented in R09)."""
+
+    renderer_type: str = "o3de"
+    """Type identifier for the O3DE renderer preset."""
+
+    launcher_type: ClassVar[str | None] = None
+    """O3DE does not launch Kit / Isaac Sim; the Native Host is attached via context."""
+
+    cloning_contexts: tuple[type | str, ...] = ()
+    """Phase 1 does not introduce an OVRTX/Fabric-style cloner."""
+
+    engine_path: str | None = None
+    """O3DE engine root. Empty means reuse an already-open context session."""
+
+    project_path: str | None = None
+    """O3DE project root. Empty means reuse an already-open context session."""
+
+    project_build_path: str = "build/windows"
+    """Build directory relative to :attr:`project_path`."""
+
+    profile_bin_path: str | None = None
+    """Optional explicit profile binary directory."""
+
+    log_path: str | None = None
+    """Optional host log path."""
+
+    allow_create_host: bool = True
+    """If True, the later renderer may Create a host when none is open. If False, attach only."""
+
+    headless: bool = False
+    """Phase 1 default is a windowed host. ``True`` is construction-time fail-closed (A.6)."""
+
+    offscreen_width: int | None = None
+    """Offscreen view width. ``None`` uses ``CameraCfg.width``."""
+
+    offscreen_height: int | None = None
+    """Offscreen view height. ``None`` uses ``CameraCfg.height``."""
+
+    depth_clipping_behavior: Literal["max", "zero", "none"] = "none"
+    """Depth miss-pixel behavior, aligned with the RTX field name for CameraCfg forwarding."""
+
+    colorize_semantic_segmentation: bool = True
+    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+
+    colorize_instance_segmentation: bool = True
+    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+
+    colorize_instance_id_segmentation: bool = True
+    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+
+    semantic_filter: str | list[str] = "*:*"
+    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+
+    semantic_segmentation_mapping: dict = field(default_factory=dict)
+    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+
+    async_rendering: bool = False
+    """Phase 1 is synchronous. ``True`` is construction-time fail-closed."""
+
+    readback_timeout_ticks: int = 120
+    """Maximum NativeHost.Tick pumps while waiting for an offscreen readback."""
+
+    fail_closed: bool = True
+    """Timeouts, format mismatches, and host faults must raise. This cannot be disabled."""
+
+    frame_transport: Literal["cpu_readback"] = "cpu_readback"
+    """Phase 1 only supports Atom attachment readback to CPU, then a copy onto ``spec.device``."""
+
+    def __post_init__(self) -> None:
+        super_post = getattr(super(), "__post_init__", None)
+        if callable(super_post):
+            super_post()
+        self._validate_phase1_cfg_fields()
+
+    def validate_config(self) -> None:
+        """Re-check construction-time field constraints (hook used by ``isaaclab.utils.validate``)."""
+        self._validate_phase1_cfg_fields()
+
+    def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
+        """Return the layouts Phase 1 can actually deliver.
+
+        Only ``rgb`` and ``rgba`` are declared so :meth:`CameraCfg.validate_config` rejects
+        any other requested kind at construction / validate time. Depth and other kinds
+        must not be listed until they are delivered.
+        """
+        return {
+            RenderBufferKind.RGB: RenderBufferSpec(3, wp.uint8),
+            RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
+        }
+
+    def validate_camera_cfg(self, camera_cfg: object) -> None:
+        """Fail-closed on CameraCfg fields that Phase 1 cannot honor."""
+        renderer_cfg = getattr(camera_cfg, "renderer_cfg", None)
+        assert_resolved_o3de_renderer_cfg(renderer_cfg)
+
+        isp_cfg = getattr(camera_cfg, "isp_cfg", None)
+        if isp_cfg is not None:
+            raise ValueError(
+                "CameraCfg.isp_cfg is not supported by O3DERendererCfg in Phase 1; refusing to start."
+            )
+
+        render_settings = getattr(camera_cfg, "render_settings", None)
+        if render_settings:
+            raise ValueError(
+                "CameraCfg.render_settings is not empty; O3DERendererCfg does not forward "
+                "OVRTX render-product attributes and refuses to start."
+            )
+
+        cloning_contexts = getattr(camera_cfg, "cloning_contexts", ()) or ()
+        if cloning_contexts:
+            raise ValueError(
+                "CameraCfg.cloning_contexts is not supported by O3DERendererCfg in Phase 1; "
+                "refusing to start."
+            )
+
+        spawn = getattr(camera_cfg, "spawn", None)
+        if spawn is not None:
+            if _is_fisheye_spawn(spawn):
+                raise ValueError(
+                    "FisheyeCameraCfg is not supported by O3DERendererCfg in Phase 1; refusing to start."
+                )
+            if _distortion_is_requested(getattr(spawn, "distortion", None)):
+                raise ValueError(
+                    "Non-zero or requested lens distortion is not supported by O3DERendererCfg "
+                    "in Phase 1; refusing to start."
+                )
+            for attr_name in ("horizontal_aperture_offset", "vertical_aperture_offset"):
+                value = getattr(spawn, attr_name, 0.0) or 0.0
+                if abs(float(value)) > _APERTURE_OFFSET_EPS:
+                    raise ValueError(
+                        f"CameraCfg.spawn.{attr_name}={value} is not supported by O3DERendererCfg "
+                        f"(absolute offset > {_APERTURE_OFFSET_EPS} is fail-closed)."
+                    )
+            f_stop = getattr(spawn, "f_stop", 0.0) or 0.0
+            if float(f_stop) != 0.0:
+                raise ValueError(
+                    "CameraCfg.spawn.f_stop != 0 is not supported by O3DERendererCfg in Phase 1; "
+                    "refusing to start."
+                )
+
+        self._validate_phase1_cfg_fields()
+
+    def _segmentation_kinds_declared(self) -> bool:
+        supported = {str(kind) for kind in self.supported_output_types()}
+        return bool(supported & _SEGMENTATION_KINDS)
+
+    def _validate_phase1_cfg_fields(self) -> None:
+        if self.async_rendering:
+            raise ValueError("O3DERendererCfg.async_rendering=True is not supported; refusing to start.")
+        if self.frame_transport != "cpu_readback":
+            raise ValueError(
+                "O3DERendererCfg.frame_transport other than cpu_readback is not supported in Phase 1."
+            )
+        if self.headless:
+            raise ValueError(
+                "O3DERendererCfg.headless=True remains fail-closed in Phase 1. "
+                "Windowless capture is feasible (console-mode + DX12) but must be "
+                "process-isolated; windowless Close is not a clean destructor."
+            )
+        if not self.fail_closed:
+            raise ValueError("O3DERendererCfg.fail_closed must remain True.")
+        if not isinstance(self.readback_timeout_ticks, int) or self.readback_timeout_ticks <= 0:
+            raise ValueError(
+                "O3DERendererCfg.readback_timeout_ticks must be a positive integer; refusing to start."
+            )
+        if self.cloning_contexts:
+            raise ValueError(
+                "O3DERendererCfg.cloning_contexts must remain empty in Phase 1; refusing to start."
+            )
+        if not self._segmentation_kinds_declared():
+            for field_name, default in _SEGMENTATION_FIELD_DEFAULTS.items():
+                value = getattr(self, field_name)
+                if value != default:
+                    raise ValueError(
+                        f"O3DERendererCfg.{field_name}={value!r} is not the Phase 1 default and "
+                        "segmentation is not in supported_output_types(); refusing to start."
+                    )
+
+
+def _install_camera_cfg_validation_hook() -> None:
+    """Extend official CameraCfg.validate_config for resolved O3DERendererCfg only.
+
+    Official data-type wording stays in CameraCfg.validate_config (HEAD ``:263``). Extra
+    O3DE spawn / ISP / render_settings checks run only when the resolved renderer is
+    O3DERendererCfg, so unrequested default-backend paths are unchanged.
+    """
+    try:
+        from isaaclab.sensors.camera.camera_cfg import CameraCfg
+    except ImportError:
+        return
+    original = CameraCfg.validate_config
+    if getattr(original, "_o3de_r09_wrapped", False):
+        return
+
+    def validate_config(self) -> None:
+        original(self)
+        renderer_cfg = getattr(self, "renderer_cfg", None)
+        if isinstance(renderer_cfg, O3DERendererCfg):
+            renderer_cfg.validate_camera_cfg(self)
+
+    validate_config._o3de_r09_wrapped = True  # type: ignore[attr-defined]
+    CameraCfg.validate_config = validate_config  # type: ignore[method-assign]
+
+
+_install_camera_cfg_validation_hook()

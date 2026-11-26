@@ -9,3 +9,11 @@ try:
     __version__ = importlib.metadata.version("isaaclab-o3de")
 except importlib.metadata.PackageNotFoundError:
     __version__ = "0.0.0"
+
+
+def __getattr__(name: str):
+    if name == "O3DERendererCfg":
+        from isaaclab_o3de.renderers import O3DERendererCfg
+
+        return O3DERendererCfg
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
