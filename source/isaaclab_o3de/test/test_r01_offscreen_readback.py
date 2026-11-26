@@ -4,7 +4,7 @@ Creates an offscreen MainPipelineRenderToTexture view on the existing singleton
 NativeHost, dumps the live RTT Pass tree at a size distinct from the window
 swapchain, and reads Color / DepthLinear back through
 CapturePassAttachmentWithCallback into a C++ staging buffer. poll_* never pumps
-tick(); the test waits only by calling tick(). It never calls env.step, never
+tick() and never returns a memoryview into staging; pixels come from copy_offscreen_readback as independent bytes. The test waits only by calling tick(). It never calls env.step, never
 starts a second Atom Host, and never uses request_frame_capture or a window
 screenshot as an assertion source.
 
@@ -24,7 +24,12 @@ import struct
 
 ENGINE = Path(r"C:\Users\cloud.jin\Workspace\o3de")
 PROJECT = Path(r"C:\Users\cloud.jin\Workspace\IsaacLabO3DEProject-ptc17")
-EVIDENCE = Path(r"C:\Users\cloud.jin\Workspace\tmp\r01_offscreen_readback_20261126")
+EVIDENCE = Path(
+    os.environ.get(
+        "ISAACLAB_R01_EVIDENCE",
+        r"C:\Users\cloud.jin\Workspace\tmp\r01_offscreen_readback_20261126",
+    )
+)
 VIEW_ID = 1
 OFFSCREEN_WIDTH = 320
 OFFSCREEN_HEIGHT = 240
@@ -249,23 +254,30 @@ def _capture_aov(native: Any, aov: int, pin: dict[str, Any], log_path: Path, lab
     expected_format = "R8G8B8A8_UNORM" if aov == AOV_COLOR else "R32_FLOAT"
     if info.get("format") != expected_format:
         raise RuntimeError(f"{label} format is {info.get('format')!r}, expected {expected_format}")
-    view = info.get("buffer")
-    if view is None:
-        raise RuntimeError(f"{label} poll did not return a CPU buffer")
-    data = bytes(view)
+    # R05: poll is metadata-only and must not alias C++ staging via memoryview.
+    if info.get("buffer") is not None:
+        raise RuntimeError(
+            f"{label} poll_offscreen_readback returned a buffer ({type(info.get('buffer'))!r}); "
+            "poll must return metadata only, with pixels copied via copy_offscreen_readback"
+        )
+    copied = native.copy_offscreen_readback(capture_id)
+    data = copied.get("data")
+    if not isinstance(data, (bytes, bytearray)):
+        raise RuntimeError(f"{label} copy_offscreen_readback did not return independent bytes")
+    data = bytes(data)
     if len(data) != int(info.get("byte_count") or 0):
-        raise RuntimeError(f"{label} memoryview length {len(data)} != byte_count {info.get('byte_count')}")
+        raise RuntimeError(f"{label} copy length {len(data)} != poll byte_count {info.get('byte_count')}")
     dst = bytearray(len(data))
-    copied = native.copy_offscreen_readback(capture_id, dst)
+    copied_dst = native.copy_offscreen_readback(capture_id, dst)
     if bytes(dst) != data:
-        raise RuntimeError(f"{label} copy_offscreen_readback bytes do not match poll memoryview")
+        raise RuntimeError(f"{label} copy into caller buffer does not match independent bytes")
     stats = _buffer_stats(data, int(info["width"]), int(info["height"]), str(info["format"]))
     _log(log_path, f"{label} stats {json.dumps(stats)}")
     if stats.get("all_zero"):
         raise RuntimeError(f"{label} readback buffer is all zero / unexplained empty: {stats}")
-    # Drop the live memoryview from the saved record; keep a compact evidence payload.
     record = {k: v for k, v in info.items() if k != "buffer"}
-    record["copy_byte_count"] = copied.get("byte_count")
+    record["copy_byte_count"] = copied.get("byte_count") or copied_dst.get("byte_count")
+    record["poll_returned_buffer"] = False
     record["wait_ticks"] = ticks
     record["stats"] = stats
     record["used_request_frame_capture"] = False
