@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 """O3DENativeContext: Python facade over the in-process NativeHost singleton.
 
-Implements the design §3.2 state-machine skeleton for Phase 0 (R05 / PTC-32):
+Implements the design §3 state machine (R05 / PTC-32) and the Phase 1 R07 /
+PTC-34 reference-count, topology, scene-dedup and unique tick_owner contract:
 
     UNINITIALIZED / OPEN_IDLE / SCENE_BOUND / TICKING / READBACK_PENDING /
     FAILED / CLOSING / CLOSED
@@ -10,21 +11,30 @@ Implements the design §3.2 state-machine skeleton for Phase 0 (R05 / PTC-32):
 This is not a second Host. It wraps ``IsaacLabBridge::Host::NativeHost::Instance()``
 and never starts a second GameApplication / Atom Host.
 
+Holders (``O3DERenderer``, ``NativeO3DEVisualizer``, test fixtures) take a
+lease via :meth:`acquire` / :meth:`acquire_lease`. A later holder must attach
+and must never call ``NativeHost.Create`` a second time (A.9). Same-process
+``Close()`` then ``acquire()`` / ``Create()`` is forbidden (known
+``0xC0000005``); a new session requires a new process.
+
 Fail-closed: once the context enters FAILED (timeout, wrong slot, invalid
-state, pin mismatch, or a native error), every business API (tick, submit,
-poll, copy, read_output, load_*, create_offscreen_view, ...) keeps raising.
-It never returns an empty image and never "clears the error" to retry a
-half-open session. Only idempotent ``close()`` / ``release()`` remain legal.
+state, pin mismatch, descriptor mismatch, step-protocol violation, or a
+native error), every business API (tick, submit, poll, copy, read_output,
+load_*, create_offscreen_view, update_transforms, ...) keeps raising for
+every holder. It never returns an empty image and never "clears the error"
+to retry a half-open session. Only idempotent ``close()`` / ``release()``
+remain legal.
 
 N02 historical resource-release assertion gap remains OPEN. Shutdown follows
 the existing NativeHost.Close order (wait outstanding offscreen callbacks,
 Release ISystem, GameApplication::Stop, unload CrySystem) and does not claim
-to have closed that gap.
+to have closed that gap. A zero exit code is not proof of no leaks.
 """
 
 from __future__ import annotations
 
 import enum
+import hashlib
 import os
 import sys
 import threading
@@ -51,6 +61,22 @@ class ContextState(enum.Enum):
     CLOSED = "CLOSED"
 
 
+class ContextHolderKind(enum.Enum):
+    """Legal Context holders. Training loops must not acquire/release per step."""
+
+    RENDERER = "renderer"
+    VISUALIZER = "visualizer"
+    TEST = "test"
+
+
+class ContextTopology(enum.Enum):
+    UNBOUND = "unbound"
+    RENDERER_ONLY = "renderer_only"
+    VISUALIZER_ONLY = "visualizer_only"
+    COEXISTENCE = "coexistence"
+    TEST_ONLY = "test_only"
+
+
 class NativeContextError(RuntimeError):
     """Base error for O3DENativeContext."""
 
@@ -59,12 +85,47 @@ class NativeContextFailedError(NativeContextError):
     """Sticky fail-closed error. Subsequent business APIs keep raising this."""
 
 
+class NativeContextLease:
+    """Per-holder lease. ``close()`` is an alias of idempotent ``release()``."""
+
+    def __init__(
+        self,
+        context: "O3DENativeContext",
+        kind: ContextHolderKind,
+        lease_id: int,
+    ) -> None:
+        self._context = context
+        self.kind = kind
+        self.lease_id = int(lease_id)
+        self._released = False
+
+    @property
+    def context(self) -> "O3DENativeContext":
+        return self._context
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._context.release(lease_id=self.lease_id)
+        self._released = True
+
+    def close(self) -> None:
+        """Holder close: drop this lease only. The last holder shuts the host."""
+        self.release()
+
+
 class O3DENativeContext:
     """Process-level facade around the singleton NativeHost.
 
-    Use :meth:`acquire` / :meth:`release` (``close`` is an alias of release
-    and is idempotent). A later holder must attach; it must never call
-    ``NativeHost.Create`` a second time (A.9).
+    Use :meth:`acquire` / :meth:`acquire_lease` / :meth:`release`.
+    ``close()`` force-shuts the host (idempotent, legal from FAILED) and is
+    intended for process teardown or tests; holder objects must call
+    ``release()`` / lease ``close()`` so only the last holder runs
+    ``NativeHost.Close()``.
     """
 
     _lock = threading.Lock()
@@ -88,11 +149,39 @@ class O3DENativeContext:
         self._last_copy: Optional[bytes] = None
         self._offscreen_views: set[int] = set()
         self._scene_generation: Optional[int] = None
+        self._scene_descriptor_hash: Optional[str] = None
+        self._scene_descriptor_kind: Optional[str] = None
+        self._native_load_count = 0
+        self._native_create_count = 0
         self._n02_gap_open = True
+        self._holders: dict[int, ContextHolderKind] = {}
+        self._lease_seq = 0
+        self._last_lease_id: Optional[int] = None
+        self._tick_owner: Optional[ContextHolderKind] = None
+        self._step_guard_active = False
+        self._physics_step_count = 0
+        self._step_pose_submitted = False
+        self._step_offscreen_submitted = False
+        self._step_owner_ticked = False
+        self._step_readback_complete = False
+        self._step_display_ticks = 0
+        self._step_native_ticks = 0
 
     # ------------------------------------------------------------------
     # construction / acquire
     # ------------------------------------------------------------------
+    @classmethod
+    def _normalize_holder(cls, holder: ContextHolderKind | str | None) -> ContextHolderKind:
+        if holder is None:
+            return ContextHolderKind.TEST
+        if isinstance(holder, ContextHolderKind):
+            return holder
+        key = str(holder).strip().lower()
+        for kind in ContextHolderKind:
+            if kind.value == key or kind.name.lower() == key:
+                return kind
+        raise NativeContextError(f"unknown Context holder kind: {holder!r}")
+
     @classmethod
     def acquire(
         cls,
@@ -103,40 +192,99 @@ class O3DENativeContext:
         project_build_path: str = "build/windows",
         log_path: str | os.PathLike[str] | None = None,
         allow_create_host: bool = True,
+        holder: ContextHolderKind | str | None = None,
     ) -> "O3DENativeContext":
         engine = Path(engine_path or DEFAULT_ENGINE)
         project = Path(project_path or DEFAULT_PROJECT)
         profile = Path(profile_bin_path or PROFILE_BIN)
         log = str(log_path) if log_path is not None else ""
+        kind = cls._normalize_holder(holder)
         with cls._lock:
             inst = cls._instance
-            if inst is not None and inst._state not in (
-                ContextState.UNINITIALIZED,
-                ContextState.CLOSED,
-            ):
+            if inst is not None and inst._state == ContextState.CLOSED:
+                raise NativeContextError(
+                    "same-process Close() then acquire()/Create() is forbidden "
+                    "(known 0xC0000005); start a new process for a new session"
+                )
+            if inst is not None and inst._state not in (ContextState.UNINITIALIZED,):
                 if inst._state == ContextState.FAILED:
                     inst._raise_failed()
                 if inst._state == ContextState.CLOSING:
                     raise NativeContextError("context is closing; wait for close() to finish")
                 inst._attach_locked(engine, project, profile, project_build_path)
-                inst._refcount += 1
+                inst._register_holder_locked(kind)
                 return inst
             inst = cls()
-            inst._open_or_attach_locked(
-                engine=engine,
-                project=project,
-                profile=profile,
-                project_build_path=project_build_path,
-                log_path=log,
-                allow_create_host=allow_create_host,
-            )
-            inst._refcount = 1
+            # Publish before Create so a failed Create stays sticky (no half-open retry).
             cls._instance = inst
+            try:
+                inst._open_or_attach_locked(
+                    engine=engine,
+                    project=project,
+                    profile=profile,
+                    project_build_path=project_build_path,
+                    log_path=log,
+                    allow_create_host=allow_create_host,
+                )
+            except Exception:
+                # If we never opened a host, drop the unpublished-failure instance
+                # only when still UNINITIALIZED (allow_create_host=False with no
+                # host). Create failures become FAILED and stay sticky.
+                if inst._state in (ContextState.UNINITIALIZED,):
+                    if cls._instance is inst:
+                        cls._instance = None
+                raise
+            inst._register_holder_locked(kind)
             return inst
+
+    @classmethod
+    def acquire_lease(
+        cls,
+        *,
+        engine_path: str | os.PathLike[str] | None = None,
+        project_path: str | os.PathLike[str] | None = None,
+        profile_bin_path: str | os.PathLike[str] | None = None,
+        project_build_path: str = "build/windows",
+        log_path: str | os.PathLike[str] | None = None,
+        allow_create_host: bool = True,
+        holder: ContextHolderKind | str | None = None,
+    ) -> NativeContextLease:
+        ctx = cls.acquire(
+            engine_path=engine_path,
+            project_path=project_path,
+            profile_bin_path=profile_bin_path,
+            project_build_path=project_build_path,
+            log_path=log_path,
+            allow_create_host=allow_create_host,
+            holder=holder,
+        )
+        if ctx._last_lease_id is None:
+            raise NativeContextError("acquire_lease() did not register a holder")
+        return NativeContextLease(ctx, cls._normalize_holder(holder), ctx._last_lease_id)
 
     @classmethod
     def instance(cls) -> Optional["O3DENativeContext"]:
         return cls._instance
+
+    def _register_holder_locked(self, kind: ContextHolderKind) -> int:
+        self._lease_seq += 1
+        lease_id = self._lease_seq
+        self._holders[lease_id] = kind
+        self._last_lease_id = lease_id
+        self._refcount = len(self._holders)
+        self._refresh_tick_owner_locked()
+        return lease_id
+
+    def _refresh_tick_owner_locked(self) -> None:
+        kinds = set(self._holders.values())
+        if ContextHolderKind.RENDERER in kinds:
+            self._tick_owner = ContextHolderKind.RENDERER
+        elif ContextHolderKind.VISUALIZER in kinds:
+            self._tick_owner = ContextHolderKind.VISUALIZER
+        elif ContextHolderKind.TEST in kinds:
+            self._tick_owner = ContextHolderKind.TEST
+        else:
+            self._tick_owner = None
 
     def _open_or_attach_locked(
         self,
@@ -166,8 +314,9 @@ class O3DENativeContext:
                 self._scene_generation = int(native.scene_generation())
             return
         if not allow_create_host:
-            self._fail("Host is not open and allow_create_host=False")
+            raise NativeContextError("Host is not open and allow_create_host=False")
         try:
+            self._native_create_count += 1
             native.create(
                 engine_path=str(engine),
                 project_path=str(project),
@@ -241,8 +390,74 @@ class O3DENativeContext:
     def fail_reason(self) -> Optional[str]:
         return self._fail_reason
 
+    @property
+    def scene_generation(self) -> Optional[int]:
+        return self._scene_generation
+
+    @property
+    def scene_descriptor_hash(self) -> Optional[str]:
+        return self._scene_descriptor_hash
+
+    @property
+    def native_load_count(self) -> int:
+        return self._native_load_count
+
+    @property
+    def native_create_count(self) -> int:
+        return self._native_create_count
+
+    @property
+    def tick_owner(self) -> Optional[ContextHolderKind]:
+        return self._tick_owner
+
+    @property
+    def topology(self) -> ContextTopology:
+        kinds = set(self._holders.values())
+        has_r = ContextHolderKind.RENDERER in kinds
+        has_v = ContextHolderKind.VISUALIZER in kinds
+        if has_r and has_v:
+            return ContextTopology.COEXISTENCE
+        if has_r:
+            return ContextTopology.RENDERER_ONLY
+        if has_v:
+            return ContextTopology.VISUALIZER_ONLY
+        if ContextHolderKind.TEST in kinds:
+            return ContextTopology.TEST_ONLY
+        return ContextTopology.UNBOUND
+
+    @property
+    def holders(self) -> tuple[ContextHolderKind, ...]:
+        return tuple(self._holders[k] for k in sorted(self._holders))
+
+    @property
+    def physics_step_count(self) -> int:
+        return self._physics_step_count
+
+    @property
+    def step_pose_submitted(self) -> bool:
+        return self._step_pose_submitted
+
+    @property
+    def step_offscreen_submitted(self) -> bool:
+        return self._step_offscreen_submitted
+
+    @property
+    def step_guard_active(self) -> bool:
+        return self._step_guard_active
+
+    @property
+    def step_native_ticks(self) -> int:
+        return self._step_native_ticks
+
+    @property
+    def step_display_ticks(self) -> int:
+        return self._step_display_ticks
+
     def is_open(self) -> bool:
         return bool(self._native is not None and self._native.is_open())
+
+    def is_failed(self) -> bool:
+        return self._state == ContextState.FAILED
 
     def native_module(self) -> Any:
         if self._native is None:
@@ -268,27 +483,53 @@ class O3DENativeContext:
             # tick() is allowed while pending (to pump the GPU); submit is not.
             pass
 
+    def raise_if_failed(self) -> None:
+        """Holders (renderer / visualizer / fixtures) must all observe FAILED."""
+        if self._state == ContextState.FAILED:
+            self._raise_failed()
+
     # ------------------------------------------------------------------
     # host lifecycle
     # ------------------------------------------------------------------
-    def release(self) -> None:
+    def release(self, lease_id: int | None = None, holder: ContextHolderKind | str | None = None) -> None:
         """Drop one holder. The last holder shuts the host down (idempotent)."""
         with type(self)._lock:
-            if self._state == ContextState.CLOSED or self._refcount <= 0:
+            if self._state == ContextState.CLOSED or (self._refcount <= 0 and not self._holders):
                 self._state = ContextState.CLOSED
                 self._refcount = 0
+                self._holders.clear()
                 return
-            self._refcount = max(0, self._refcount - 1)
+            if lease_id is not None:
+                self._holders.pop(int(lease_id), None)
+            elif holder is not None:
+                kind = type(self)._normalize_holder(holder)
+                found = next((lid for lid, k in self._holders.items() if k is kind), None)
+                if found is not None:
+                    self._holders.pop(found, None)
+            elif self._holders:
+                last = max(self._holders)
+                self._holders.pop(last, None)
+            else:
+                # Backward-compatible decrement when no lease table is present.
+                pass
+            self._refcount = len(self._holders)
+            self._refresh_tick_owner_locked()
             if self._refcount > 0:
                 return
             self._shutdown_locked()
 
     def close(self) -> None:
-        """Idempotent close. Legal from FAILED. Repeating close() is safe."""
+        """Idempotent force-close. Legal from FAILED. Repeating close() is safe.
+
+        Holders should prefer :meth:`release` / :class:`NativeContextLease`.close
+        so that only the last holder runs NativeHost.Close().
+        """
         with type(self)._lock:
             if self._state == ContextState.CLOSED:
                 return
+            self._holders.clear()
             self._refcount = 0
+            self._tick_owner = None
             self._shutdown_locked()
 
     def _shutdown_locked(self) -> None:
@@ -321,16 +562,38 @@ class O3DENativeContext:
         self._expected_frame_id = None
         self._last_poll = None
         self._last_copy = None
+        self._step_guard_active = False
         self._state = ContextState.CLOSED
         # Keep _fail_reason for audit until this object is discarded / replaced.
         if type(self)._instance is self:
-            # Leave the closed instance in place until the next acquire()
-            # allocates a new session. acquire() already treats CLOSED as fresh.
+            # Leave the closed instance in place. Subsequent same-process
+            # acquire()/Create() is forbidden (known 0xC0000005).
             pass
 
     # ------------------------------------------------------------------
-    # ticking / scene
+    # tick ownership / physics-step accounting
     # ------------------------------------------------------------------
+    def begin_step(self) -> int:
+        """Start a guarded Lab physics step.
+
+        While the guard is active, at most one pose submit and one offscreen
+        submit are allowed. Extra viewport ticks may only happen after this
+        step's readback completes, and must not change locked offscreen
+        attachments.
+        """
+        self._require_live(allow_pending=True)
+        if self._state == ContextState.READBACK_PENDING:
+            self._fail("begin_step() is illegal while an offscreen readback is pending")
+        self._physics_step_count += 1
+        self._step_guard_active = True
+        self._step_pose_submitted = False
+        self._step_offscreen_submitted = False
+        self._step_owner_ticked = False
+        self._step_readback_complete = False
+        self._step_display_ticks = 0
+        self._step_native_ticks = 0
+        return self._physics_step_count
+
     def tick(self) -> None:
         self._require_live(allow_pending=True)
         previous = self._state
@@ -339,6 +602,8 @@ class O3DENativeContext:
             self.native_module().tick()
         except Exception as exc:  # noqa: BLE001
             self._fail(f"tick failed: {type(exc).__name__}: {exc}")
+        self._step_native_ticks += 1
+        self._step_owner_ticked = True
         if self.native_module().scene_ready() and previous in (
             ContextState.OPEN_IDLE,
             ContextState.TICKING,
@@ -355,24 +620,82 @@ class O3DENativeContext:
         if self.native_module().scene_ready() and self._state == ContextState.OPEN_IDLE:
             self._state = ContextState.SCENE_BOUND
 
-    def load_min_scene(self) -> None:
-        self._require_live()
-        try:
-            self.native_module().load_min_scene()
-        except Exception as exc:  # noqa: BLE001
-            self._fail(f"load_min_scene failed: {type(exc).__name__}: {exc}")
-        self._state = ContextState.SCENE_BOUND
-        self._scene_generation = int(self.native_module().scene_generation())
+    def tick_if_idle(self) -> bool:
+        """Visualizer / idle pump. Returns True if a native Tick actually ran.
 
-    def load_mapped_scene(self, descriptor: str) -> int:
+        Coexistence: the renderer is the unique tick_owner. If this physics
+        step has already been pumped (or a readback is pending), this is a
+        no-op. After the step's readback completes, a display Tick is
+        allowed but must not submit a new pose or offscreen capture.
+        """
+        self._require_live(allow_pending=True)
+        if self._state == ContextState.READBACK_PENDING:
+            return False
+        if (
+            self._tick_owner is ContextHolderKind.RENDERER
+            and not self._step_readback_complete
+            and (self._step_offscreen_submitted or self._step_owner_ticked)
+        ):
+            return False
+        self.tick()
+        self._step_display_ticks += 1
+        return True
+
+    # ------------------------------------------------------------------
+    # scene
+    # ------------------------------------------------------------------
+    @staticmethod
+    def hash_scene_descriptor(descriptor: str, *, kind: str = "mapped") -> str:
+        payload = f"{kind}\n{descriptor}".encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def _bind_or_load_scene(self, *, kind: str, descriptor: str, loader) -> int:
         self._require_live()
+        digest = self.hash_scene_descriptor(descriptor, kind=kind)
+        if self._scene_descriptor_hash is not None:
+            if digest == self._scene_descriptor_hash:
+                generation = self._scene_generation
+                if generation is None and self.native_module().scene_ready():
+                    generation = int(self.native_module().scene_generation())
+                    self._scene_generation = generation
+                if generation is None:
+                    self._fail("scene already bound but scene_generation is missing")
+                return int(generation)
+            self._fail(
+                "scene descriptor mismatch (fail-closed): refusing to Load over "
+                f"existing generation={self._scene_generation} "
+                f"kind={self._scene_descriptor_kind} hash={self._scene_descriptor_hash} "
+                f"requested_kind={kind} requested_hash={digest}"
+            )
         try:
-            generation = int(self.native_module().load_mapped_scene(descriptor))
+            result = loader()
         except Exception as exc:  # noqa: BLE001
-            self._fail(f"load_mapped_scene failed: {type(exc).__name__}: {exc}")
+            self._fail(f"{kind} load failed: {type(exc).__name__}: {exc}")
+        self._native_load_count += 1
+        if result is None:
+            generation = int(self.native_module().scene_generation())
+        else:
+            generation = int(result)
         self._scene_generation = generation
+        self._scene_descriptor_hash = digest
+        self._scene_descriptor_kind = kind
         self._state = ContextState.SCENE_BOUND
         return generation
+
+    def load_min_scene(self) -> int:
+        return self._bind_or_load_scene(
+            kind="min_scene",
+            descriptor="",
+            loader=lambda: self.native_module().load_min_scene(),
+        )
+
+    def load_mapped_scene(self, descriptor: str) -> int:
+        text = str(descriptor)
+        return self._bind_or_load_scene(
+            kind="mapped",
+            descriptor=text,
+            loader=lambda: self.native_module().load_mapped_scene(text),
+        )
 
     def create_offscreen_view(self, view_id: int, width: int, height: int, pipeline_template: str | None = None) -> None:
         self._require_live()
@@ -406,6 +729,19 @@ class O3DENativeContext:
         except Exception as exc:  # noqa: BLE001
             self._fail(f"dump_live_pass_tree failed: {type(exc).__name__}: {exc}")
 
+    def update_transforms(self, *args: Any, **kwargs: Any) -> Any:
+        """Submit one pose batch. Guarded steps allow this at most once."""
+        self._require_live()
+        if self._step_guard_active and self._step_pose_submitted:
+            self._fail("pose submit already performed for this physics step")
+        try:
+            receipt = self.native_module().update_transforms(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"update_transforms failed: {type(exc).__name__}: {exc}")
+        if self._step_guard_active:
+            self._step_pose_submitted = True
+        return receipt
+
     # ------------------------------------------------------------------
     # readback
     # ------------------------------------------------------------------
@@ -419,6 +755,8 @@ class O3DENativeContext:
         pass_hierarchy: list[str] | None = None,
     ) -> int:
         self._require_live()
+        if self._step_guard_active and self._step_offscreen_submitted:
+            self._fail("offscreen submit already performed for this physics step")
         pin = dict(pin or {})
         if "frame_id" not in pin:
             pin["frame_id"] = int(self.native_module().tick_count())
@@ -438,6 +776,8 @@ class O3DENativeContext:
         self._last_poll = None
         self._last_copy = None
         self._state = ContextState.READBACK_PENDING
+        if self._step_guard_active:
+            self._step_offscreen_submitted = True
         return capture_id
 
     def poll(self, capture_id: int | None = None) -> dict[str, Any] | None:
@@ -490,6 +830,7 @@ class O3DENativeContext:
         self._last_poll = {k: v for k, v in (info or {}).items() if k != "data"}
         if self._state == ContextState.READBACK_PENDING:
             self._state = ContextState.SCENE_BOUND if self.native_module().scene_ready() else ContextState.OPEN_IDLE
+            self._step_readback_complete = True
         return payload
 
     def read_output(self, capture_id: int | None = None, *, timeout_ticks: int = 120) -> bytes:
@@ -571,7 +912,10 @@ class O3DENativeContext:
 # Re-export for tests that import the module file directly via sys.path.
 __all__ = [
     "ContextState",
+    "ContextHolderKind",
+    "ContextTopology",
     "NativeContextError",
     "NativeContextFailedError",
+    "NativeContextLease",
     "O3DENativeContext",
 ]
