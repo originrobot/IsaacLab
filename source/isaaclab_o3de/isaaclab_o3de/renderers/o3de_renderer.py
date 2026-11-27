@@ -76,10 +76,12 @@ when ``context`` is omitted and a live method needs the host.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import threading
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -415,6 +417,9 @@ class O3DERenderer(BaseRenderer):
         self._provisional_frame_id: int | None = None
         self._stage: Any = None
         self._prepared_num_envs: int | None = None
+        self._scene_binding: Any | None = None
+        self._mapping_proof: list[dict[str, Any]] | None = None
+        self._scene_load_ticks: int = 0
 
     def _fail(self, reason: str, *, sticky: bool = True) -> None:
         if sticky:
@@ -589,6 +594,91 @@ class O3DERenderer(BaseRenderer):
         self._prepared_num_envs = int(num_envs)
         if self._context is None:
             self._ensure_context()
+        self._bind_and_load_mapped_scene(stage, int(num_envs))
+
+    def _project_root(self) -> Path:
+        from isaaclab_o3de.native import DEFAULT_PROJECT
+
+        return Path(self.cfg.project_path or DEFAULT_PROJECT)
+
+    def _bind_and_load_mapped_scene(self, stage: Any, num_envs: int) -> None:
+        """Load the official SDP-mapped scene when a live stage is present.
+
+        ``stage is None`` or a SimulationContext without a scene-data provider
+        (the R10 fake-host / fixture path) is left unchanged: those tests load
+        a mapped scene themselves and inject body poses through
+        ``set_pending_body_transforms``. Waiting here pumps only
+        ``NativeHost.Tick``, never ``sim.step``.
+        """
+        if stage is None:
+            return
+        sim = self._sim
+        get_provider = getattr(sim, "get_scene_data_provider", None)
+        get_plan = getattr(sim, "get_clone_plan", None)
+        if not callable(get_provider) or not callable(get_plan):
+            return
+        provider = get_provider()
+        plan = get_plan()
+        if provider is None or plan is None:
+            self._fail(
+                "prepare_stage received a USD stage but SceneDataProvider or "
+                "clone plan is missing; refusing to start without a mapped scene"
+            )
+        from isaaclab_o3de.native.asset_catalog import build_auto_objects
+        from isaaclab_o3de.native.provider import NativeSceneBinding
+
+        try:
+            objects, proof = build_auto_objects(provider, stage, num_envs, self._project_root(), plan)
+            binding = NativeSceneBinding(provider, objects)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"failed to build official mapped scene: {type(exc).__name__}: {exc}")
+        ctx = self._ensure_context()
+        native = ctx.native_module() if hasattr(ctx, "native_module") else None
+        tick_count = int(native.tick_count()) if native is not None and hasattr(native, "tick_count") else 0
+        # A newly created windowed host may need a few startup ticks before Load.
+        if tick_count < 1:
+            for _ in range(60):
+                ctx.tick()
+                self._scene_load_ticks += 1
+                if native is not None and hasattr(native, "tick_count") and int(native.tick_count()) >= 1:
+                    break
+        try:
+            generation = ctx.load_mapped_scene(binding.scene_descriptor)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"load_mapped_scene failed: {type(exc).__name__}: {exc}")
+        self._wait_mapped_scene_ready(int(generation))
+        self._scene_binding = binding
+        self._mapping_proof = proof
+        logger.info(
+            "O3DERenderer prepared mapped scene generation=%s objects=%s ticks=%s",
+            generation,
+            len(binding.paths),
+            self._scene_load_ticks,
+        )
+
+    def _wait_mapped_scene_ready(self, generation: int, *, tick_budget: int = 300) -> None:
+        ctx = self._ensure_context()
+        native = ctx.native_module() if hasattr(ctx, "native_module") else None
+        last_info: Any = None
+        for _ in range(int(tick_budget)):
+            if native is not None and hasattr(native, "get_mapped_scene"):
+                last_info = json.loads(native.get_mapped_scene())
+                if int(last_info.get("generation", -1)) != int(generation):
+                    self._fail(
+                        "mapped scene generation changed during prepare_stage: "
+                        f"expected {generation}, got {last_info.get('generation')}"
+                    )
+                visuals = [v for obj in last_info.get("objects", []) for v in obj.get("visuals", [])]
+                if visuals and all(v.get("model_ready") for v in visuals):
+                    return
+            elif native is not None and hasattr(native, "scene_ready") and bool(native.scene_ready()):
+                return
+            ctx.tick()
+            self._scene_load_ticks += 1
+        self._fail(
+            "mapped Cartpole scene was not ready after "
+            f"{tick_budget} NativeHost.Tick pumps (generation={generation}, last={last_info})"
+        )
 
     def create_render_data(self, spec: CameraRenderSpec) -> O3DERenderData:
         self._require_live()
@@ -659,14 +749,25 @@ class O3DERenderer(BaseRenderer):
     def update_transforms(self) -> None:
         self._require_live()
         frame_id = self._frame_id_for_transforms()
-        if self._pending_body_ids is None or len(self._pending_body_ids) == 0:
-            ids, positions, quaternions = empty_transform_buffers()
-        else:
+        if self._pending_body_ids is not None:
+            if len(self._pending_body_ids) == 0:
+                ids, positions, quaternions = empty_transform_buffers()
+            else:
+                ids, positions, quaternions = as_contiguous_transform_buffers(
+                    self._pending_body_ids,
+                    self._pending_body_positions,
+                    self._pending_body_quaternions,
+                )
+        elif self._scene_binding is not None:
+            try:
+                frame = self._scene_binding.snapshot()
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"scene binding snapshot failed: {type(exc).__name__}: {exc}")
             ids, positions, quaternions = as_contiguous_transform_buffers(
-                self._pending_body_ids,
-                self._pending_body_positions,
-                self._pending_body_quaternions,
+                frame.ids, frame.positions, frame.quaternions
             )
+        else:
+            ids, positions, quaternions = empty_transform_buffers()
         try:
             self._host_call("update_transforms", int(frame_id), ids, positions, quaternions)
         except O3DERendererError:
@@ -1230,4 +1331,6 @@ class O3DERenderer(BaseRenderer):
                 logger.warning("O3DERenderer lease release failed: %s", exc)
             self._owns_lease = False
             self._lease = None
+        self._scene_binding = None
+        self._mapping_proof = None
         self._closed = True
