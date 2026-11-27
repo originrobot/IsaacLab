@@ -6,8 +6,10 @@
 """Configuration for the O3DE RTX-standard renderer (Phase 1 / 1b).
 
 Phase 1 delivered ``rgb`` / ``rgba``. Phase 1b (R13) additionally declares
-``depth`` and ``distance_to_image_plane``. This module must remain importable
-without Kit / ``isaacsim``.
+``depth`` and ``distance_to_image_plane``. R14 adds a configurable VRAM /
+resource cap (appendix A.18) and documents the serial single-View strategy
+for ``num_envs>1``. This is not a tiled render product. This module must
+remain importable without Kit / ``isaacsim``.
 """
 
 from __future__ import annotations
@@ -105,8 +107,11 @@ class O3DERendererCfg(RendererCfg):
 
     Declares the layouts actually delivered: ``rgb`` / ``rgba`` (Phase 1) plus
     ``depth`` / ``distance_to_image_plane`` (Phase 1b / R13). ``distance_to_camera``
-    stays undeclared until appendix A.2 is closed. This configuration must remain
-    importable without Kit / ``isaacsim``.
+    stays undeclared until appendix A.2 is closed. ``num_envs>1`` is rendered
+    by a single offscreen View posed and read back once per environment
+    (R14); this is not a tiled render product and is not claimed equivalent
+    to Isaac RTX tiled rendering. This configuration must remain importable
+    without Kit / ``isaacsim``.
     """
 
     class_type: type | str = "{DIR}.o3de_renderer:O3DERenderer"
@@ -177,6 +182,23 @@ class O3DERendererCfg(RendererCfg):
 
     frame_transport: Literal["cpu_readback"] = "cpu_readback"
     """Phase 1 only supports Atom attachment readback to CPU, then a copy onto ``spec.device``."""
+
+    max_vram_mb: int = 16384
+    """Appendix A.18 VRAM / resource cap in mebibytes.
+
+    Exceeding the cap is fail-closed (``O3DERendererError``). The renderer
+    must not lower the requested offscreen or camera resolution to stay
+    under budget. This is a hard upper bound, not a reservation, and does
+    not claim tiled-product cost equivalence with Isaac RTX.
+    """
+
+    multi_env_strategy: Literal["serial_single_view"] = "serial_single_view"
+    """How multiple Camera instances are rendered.
+
+    R14 delivers one offscreen View that is posed and read back once per
+    environment (serial). ``"tiled"`` and other strategies are rejected;
+    this path is not a tiled render product.
+    """
 
     def __post_init__(self) -> None:
         super_post = getattr(super(), "__post_init__", None)
@@ -286,6 +308,16 @@ class O3DERendererCfg(RendererCfg):
         if self.cloning_contexts:
             raise ValueError(
                 "O3DERendererCfg.cloning_contexts must remain empty in Phase 1; refusing to start."
+            )
+        if not isinstance(self.max_vram_mb, int) or isinstance(self.max_vram_mb, bool) or self.max_vram_mb <= 0:
+            raise ValueError(
+                "O3DERendererCfg.max_vram_mb must be a positive integer (MiB); refusing to start."
+            )
+        if self.multi_env_strategy != "serial_single_view":
+            raise ValueError(
+                "O3DERendererCfg.multi_env_strategy must be 'serial_single_view' in R14; "
+                f"got {self.multi_env_strategy!r}. Tiled render product is not delivered "
+                "and is not claimed equivalent to Isaac RTX."
             )
         if not self._segmentation_kinds_declared():
             for field_name, default in _SEGMENTATION_FIELD_DEFAULTS.items():

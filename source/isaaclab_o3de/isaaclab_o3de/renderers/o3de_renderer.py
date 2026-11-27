@@ -52,6 +52,16 @@ Phase 1 contract (do not weaken):
   distance; miss pixels are ``z == far`` and map to ``+inf`` / ``0.0`` /
   ``far`` according to ``depth_clipping_behavior`` (default ``"none"``,
   RTX-aligned). The default is never silently changed to ``0.0``.
+* R14 / PTC-40 renders ``num_envs>1`` with a **single offscreen View**
+  that is posed and read back once per environment (serial CPU
+  readback). ``update_transforms`` still pushes every mapped rigid-body
+  pose first; ``render`` then sets each env's world camera pose on that
+  same View, waits for a synchronous CPU readback, and writes the
+  ``env_idx`` slice of a ``(N, H, W, C)`` staging buffer. This is not a
+  tiled render product and is not claimed equivalent to Isaac RTX tiled
+  rendering. Cloning env0 into the other slices is fail-closed.
+  Appendix A.18: ``max_vram_mb`` is a hard cap; exceeding it raises
+  ``O3DERendererError`` without lowering the requested resolution.
 
 Frame-id mapping (locked by ``test_r10_o3de_renderer.py``):
 
@@ -480,6 +490,13 @@ class O3DERenderData:
     last_proj_info: list[dict[str, Any] | None] = field(default_factory=list)
     discarded_capture_ids: set[int] = field(default_factory=set)
     cleaned: bool = False
+    instance_count: int = 1
+    serial_single_view: bool = True
+    tiled_render_product: bool = False
+    env_positions: Any = None
+    env_orientations: Any = None
+    staging_env_idx: int = 0
+    filled_env_slices: set[int] = field(default_factory=set)
 
 
 def _as_numpy(value: Any, dtype: np.dtype | type = np.float32) -> np.ndarray:
@@ -522,8 +539,107 @@ def _pins_equal(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
     return True
 
 
+def query_vram_usage_mb(probe: Any | None = None) -> dict[str, Any]:
+    """Sample VRAM / resource use for appendix A.18.
+
+    When *probe* is provided (tests), it is authoritative. Otherwise this
+    records PyTorch CUDA allocated/reserved peaks and NVML / nvidia-smi GPU
+    usage when those interfaces exist. Missing sources are left as ``None``
+    rather than guessed. ``peak_mb`` is the maximum of the numeric fields
+    that were actually observed.
+    """
+    sample: dict[str, Any] = {
+        "torch_allocated_mb": None,
+        "torch_allocated_peak_mb": None,
+        "torch_reserved_mb": None,
+        "torch_reserved_peak_mb": None,
+        "nvml_used_mb": None,
+        "nvml_total_mb": None,
+        "nvidia_smi_used_mb": None,
+        "nvidia_smi_total_mb": None,
+        "probe_mb": None,
+        "used_mb": None,
+        "peak_mb": None,
+        "source": "default",
+    }
+    if probe is not None:
+        value = probe()
+        if isinstance(value, dict):
+            sample.update({k: v for k, v in value.items() if k in sample or k.endswith("_mb")})
+            probe_mb = value.get("used_mb", value.get("peak_mb"))
+            if probe_mb is None:
+                nums = [float(v) for v in value.values() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+                probe_mb = max(nums) if nums else None
+        else:
+            probe_mb = float(value)
+        sample["probe_mb"] = None if probe_mb is None else float(probe_mb)
+        sample["used_mb"] = sample["probe_mb"]
+        sample["peak_mb"] = sample["probe_mb"]
+        sample["source"] = "probe"
+        return sample
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            sample["torch_allocated_mb"] = float(torch.cuda.memory_allocated()) / (1024.0 * 1024.0)
+            sample["torch_allocated_peak_mb"] = float(torch.cuda.max_memory_allocated()) / (1024.0 * 1024.0)
+            sample["torch_reserved_mb"] = float(torch.cuda.memory_reserved()) / (1024.0 * 1024.0)
+            sample["torch_reserved_peak_mb"] = float(torch.cuda.max_memory_reserved()) / (1024.0 * 1024.0)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        sample["nvml_used_mb"] = float(info.used) / (1024.0 * 1024.0)
+        sample["nvml_total_mb"] = float(info.total) / (1024.0 * 1024.0)
+    except Exception:  # noqa: BLE001
+        try:
+            import subprocess
+
+            out = subprocess.check_output(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=memory.used,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                timeout=5,
+            )
+            first = out.strip().splitlines()[0]
+            used_s, total_s = [part.strip() for part in first.split(",")]
+            sample["nvidia_smi_used_mb"] = float(used_s)
+            sample["nvidia_smi_total_mb"] = float(total_s)
+        except Exception:  # noqa: BLE001
+            pass
+    observed = [
+        float(sample[name])
+        for name in (
+            "torch_allocated_mb",
+            "torch_allocated_peak_mb",
+            "torch_reserved_mb",
+            "torch_reserved_peak_mb",
+            "nvml_used_mb",
+            "nvidia_smi_used_mb",
+        )
+        if sample.get(name) is not None
+    ]
+    if observed:
+        current = [
+            float(sample[name])
+            for name in ("torch_allocated_mb", "torch_reserved_mb", "nvml_used_mb", "nvidia_smi_used_mb")
+            if sample.get(name) is not None
+        ]
+        sample["used_mb"] = max(current) if current else max(observed)
+        sample["peak_mb"] = max(observed)
+        sample["source"] = "pytorch_cuda+nvml_or_nvidia_smi"
+    return sample
+
+
 class O3DERenderer(BaseRenderer):
-    """Phase 1 O3DE RTX-standard renderer: synchronous CPU readback + frame pin."""
+    """Phase 1 / 1b O3DE RTX-standard renderer: synchronous CPU readback + serial single View."""
 
     def __init__(
         self,
@@ -563,6 +679,9 @@ class O3DERenderer(BaseRenderer):
         self._scene_binding: Any | None = None
         self._mapping_proof: list[dict[str, Any]] | None = None
         self._scene_load_ticks: int = 0
+        self._vram_probe: Any | None = None
+        self.vram_samples: list[dict[str, Any]] = []
+        self.vram_peak_mb: float | None = None
 
     def _fail(self, reason: str, *, sticky: bool = True) -> None:
         if sticky:
@@ -628,6 +747,97 @@ class O3DERenderer(BaseRenderer):
             f"Native Host API {name!r} is missing; O3DERenderer cannot silently skip this call"
         )
         raise AssertionError("unreachable")
+
+    def set_vram_probe(self, probe: Any) -> None:
+        """Inject a VRAM usage probe for tests (appendix A.18).
+
+        ``probe`` must be a zero-argument callable returning a used-MiB number
+        or a dict containing ``used_mb`` / ``peak_mb``. Production leaves this
+        unset and queries PyTorch CUDA plus NVML / nvidia-smi.
+        """
+        self._vram_probe = probe
+
+    def _query_vram_sample(self, *, where: str, width: int, height: int) -> dict[str, Any]:
+        sample = query_vram_usage_mb(self._vram_probe)
+        sample["where"] = where
+        sample["width"] = int(width)
+        sample["height"] = int(height)
+        peak = sample.get("peak_mb")
+        if peak is not None:
+            peak_f = float(peak)
+            if self.vram_peak_mb is None or peak_f > float(self.vram_peak_mb):
+                self.vram_peak_mb = peak_f
+        self.vram_samples.append(sample)
+        return sample
+
+    def _enforce_vram_budget(self, *, where: str, width: int, height: int) -> dict[str, Any]:
+        sample = self._query_vram_sample(where=where, width=width, height=height)
+        cap = int(self.cfg.max_vram_mb)
+        used = sample.get("used_mb")
+        if used is None:
+            used = sample.get("peak_mb")
+        if used is not None and float(used) > cap:
+            self._fail(
+                f"appendix A.18: VRAM usage {float(used):.1f} MiB exceeds "
+                f"max_vram_mb={cap} during {where}; offscreen resolution remains "
+                f"{int(width)}x{int(height)} (refusing to lower resolution to stay under budget)"
+            )
+        return sample
+
+    def _apply_stored_env_pose(self, data: O3DERenderData, env_idx: int) -> None:
+        """Set the single offscreen View to the stored world pose of ``env_idx``."""
+        view_id = int(data.view_ids[0])
+        q_world = np.ascontiguousarray(data.env_orientations[env_idx], dtype=np.float32)
+        normalize_quat_xyzw(q_world)
+        try:
+            pose_info = self._host_call(
+                "set_offscreen_camera_pose",
+                int(view_id),
+                np.ascontiguousarray(data.env_positions[env_idx], dtype=np.float32),
+                q_world,
+            )
+        except O3DERendererError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._fail(
+                f"set_offscreen_camera_pose failed for env {env_idx}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+        if isinstance(pose_info, dict):
+            data.last_pose_info[env_idx] = pose_info
+
+    def _write_env_staging_slice(self, data: O3DERenderData, kind: str, image_hwc: np.ndarray) -> None:
+        """Write one env's HWC image into ``staging_by_kind[kind][env_idx]``.
+
+        Allocates a full ``(N, H, W, C)`` buffer on first write. Never broadcasts
+        env0 into the other slices.
+        """
+        instance_count = int(data.instance_count or 1)
+        env_idx = int(data.staging_env_idx)
+        if env_idx < 0 or env_idx >= instance_count:
+            self._fail(
+                f"staging env_idx={env_idx} is outside instance_count={instance_count}"
+            )
+        image = np.ascontiguousarray(image_hwc)
+        if image.ndim != 3:
+            self._fail(f"staging image for kind {kind!r} must be HWC, got {image.shape}")
+        height, width, channels = image.shape
+        if height != data.height or width != data.width:
+            self._fail(
+                f"staging size {width}x{height} does not match offscreen view "
+                f"{data.width}x{data.height} for kind {kind!r}"
+            )
+        existing = data.staging_by_kind.get(kind)
+        if existing is None:
+            existing = np.empty((instance_count, height, width, channels), dtype=image.dtype)
+            existing.fill(np.nan if np.issubdtype(image.dtype, np.floating) else 0)
+            data.staging_by_kind[kind] = existing
+        if existing.shape != (instance_count, height, width, channels):
+            self._fail(
+                f"staging buffer shape {existing.shape} does not match "
+                f"({instance_count}, {height}, {width}, {channels}) for kind {kind!r}"
+            )
+        existing[env_idx] = image
 
     def request_frame_capture(self, *args: Any, **kwargs: Any) -> None:
         """Intentionally not an observation API. Calling this is fail-closed."""
@@ -830,31 +1040,54 @@ class O3DERenderer(BaseRenderer):
         self._require_live()
         kinds = self._requested_kinds(spec)
         width, height = self._resolution(spec)
-        view_count = int(getattr(spec, "view_count", 0) or getattr(spec, "num_instances", 0) or 1)
-        if view_count <= 0:
-            self._fail(f"CameraRenderSpec.view_count must be positive, got {view_count}")
+        instance_count = int(getattr(spec, "view_count", 0) or getattr(spec, "num_instances", 0) or 1)
+        if instance_count <= 0:
+            self._fail(f"CameraRenderSpec.view_count must be positive, got {instance_count}")
+        if self._prepared_num_envs is not None and int(self._prepared_num_envs) != instance_count:
+            self._fail(
+                "CameraRenderSpec view_count / num_instances="
+                f"{instance_count} does not match prepare_stage num_envs="
+                f"{self._prepared_num_envs}"
+            )
+        if str(getattr(self.cfg, "multi_env_strategy", "serial_single_view")) != "serial_single_view":
+            self._fail(
+                "O3DERenderer only delivers serial_single_view for num_envs>1; "
+                "this is not a tiled render product"
+            )
+        # Appendix A.18: record / enforce the cap before allocating the view.
+        # Never lower width/height to stay under budget.
+        self._enforce_vram_budget(where="create_render_data", width=width, height=height)
         ctx = self._ensure_context()
-        view_ids: list[int] = []
-        for _ in range(view_count):
-            view_id = self._next_view_id
-            self._next_view_id += 1
-            try:
-                ctx.create_offscreen_view(view_id, width, height)
-            except Exception as exc:  # noqa: BLE001
-                self._fail(f"create_offscreen_view failed: {type(exc).__name__}: {exc}")
-            view_ids.append(view_id)
+        # R14: one offscreen View, reused serially for every env. Not tiled.
+        view_id = self._next_view_id
+        self._next_view_id += 1
+        try:
+            ctx.create_offscreen_view(view_id, width, height)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"create_offscreen_view failed: {type(exc).__name__}: {exc}")
         render_data = O3DERenderData(
             spec=spec,
-            view_ids=view_ids,
+            view_ids=[view_id],
             width=width,
             height=height,
             kinds=kinds,
             clipping_range=self._clipping_range(spec),
-            frozen_intrinsics=[None] * view_count,
-            last_pose_info=[None] * view_count,
-            last_proj_info=[None] * view_count,
+            frozen_intrinsics=[None] * instance_count,
+            last_pose_info=[None] * instance_count,
+            last_proj_info=[None] * instance_count,
+            instance_count=instance_count,
+            serial_single_view=True,
+            tiled_render_product=False,
         )
         self._render_data_objects.append(render_data)
+        logger.info(
+            "O3DERenderer created a serial single offscreen view (not a tiled "
+            "render product): view_id=%s instance_count=%s size=%sx%s",
+            view_id,
+            instance_count,
+            width,
+            height,
+        )
         return render_data
 
     def set_outputs(self, render_data: Any, output_data: dict[str, ProxyArray]) -> None:
@@ -961,18 +1194,29 @@ class O3DERenderer(BaseRenderer):
         pos = _as_numpy(positions, np.float32).reshape(-1, 3)
         quat = _as_numpy(orientations, np.float32).reshape(-1, 4)
         k_all = _as_numpy(intrinsics, np.float32).reshape(-1, 3, 3)
-        if not (len(pos) == len(quat) == len(k_all) == len(data.view_ids)):
+        instance_count = int(data.instance_count or len(data.view_ids) or 1)
+        if not (len(pos) == len(quat) == len(k_all) == instance_count):
             self._fail(
-                "update_camera batch size must match offscreen views: "
-                f"pos={len(pos)} quat={len(quat)} K={len(k_all)} views={len(data.view_ids)}"
+                "update_camera batch size must match instance_count "
+                "(serial single View, not a tiled product): "
+                f"pos={len(pos)} quat={len(quat)} K={len(k_all)} "
+                f"instance_count={instance_count} views={len(data.view_ids)}"
             )
+        if len(data.view_ids) != 1:
+            self._fail(
+                "O3DERenderer serial_single_view requires exactly one offscreen "
+                f"view, got view_ids={data.view_ids}; refusing to invent a tiled product"
+            )
+        data.env_positions = np.ascontiguousarray(pos, dtype=np.float32).copy()
+        data.env_orientations = np.ascontiguousarray(quat, dtype=np.float32).copy()
         logger.info(
             "O3DERenderer.update_camera convention=world quat_w_world "
             "(+X forward / +Y left / +Z up); applying fixed RotZ(-pi/2) on the "
             "Native Host via set_offscreen_camera_pose. Input is not treated as OpenGL."
         )
         near_z, far_z = data.clipping_range
-        for index, view_id in enumerate(data.view_ids):
+        view_id = int(data.view_ids[0])
+        for index in range(instance_count):
             q_world = quat[index]
             normalize_quat_xyzw(q_world)
             q_atom = world_quat_to_atom_quat(q_world)
@@ -1162,11 +1406,26 @@ class O3DERenderer(BaseRenderer):
             self._fail("single-pending-capture invariant violated: render() already submitted a capture")
         if data.output_data is None:
             self._fail("render() requires set_outputs() to have bound Camera buffers")
-        if len(data.view_ids) != 1:
+        if len(data.view_ids) != 1 or not data.serial_single_view or data.tiled_render_product:
             self._fail(
-                "Phase 1 / 1b render() submits one offscreen view at a time; "
-                "view_count>1 requires an explicit per-view submit path (R14+). "
-                "Refusing to clone env0."
+                "O3DERenderer.render() only supports serial_single_view "
+                f"(view_ids={data.view_ids}, serial_single_view={data.serial_single_view}, "
+                f"tiled_render_product={data.tiled_render_product}); "
+                "refusing to clone env0 or claim a tiled render product"
+            )
+        instance_count = int(data.instance_count or 1)
+        if instance_count <= 0:
+            self._fail(f"render() received non-positive instance_count={instance_count}")
+        if data.env_positions is None or data.env_orientations is None:
+            self._fail(
+                "render() requires update_camera() to have stored per-env world poses; "
+                "refusing to reuse a previous pose or clone env0"
+            )
+        if len(data.env_positions) != instance_count or len(data.env_orientations) != instance_count:
+            self._fail(
+                "stored camera poses do not match instance_count: "
+                f"pos={len(data.env_positions)} quat={len(data.env_orientations)} "
+                f"instance_count={instance_count}"
             )
         aovs: list[int] = []
         if needs_color_aov(data.kinds):
@@ -1175,17 +1434,36 @@ class O3DERenderer(BaseRenderer):
             aovs.append(OFFSCREEN_AOV_DEPTH_LINEAR)
         if not aovs:
             self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
-        pin = dict(data.pending_pin)
-        # Sequential Color then DepthLinear on the same view. Only one capture
-        # is pending at a time; staging of earlier AOVs is accumulated.
-        for index, aov in enumerate(aovs):
-            if index > 0:
-                data.pending_capture_id = None
-            capture_id = self._submit_aov(data.view_ids[0], pin, aov)
-            pin["capture_id"] = int(capture_id)
-            data.pending_pin = _pin_values(pin)
-            data.pending_capture_id = int(capture_id)
-            self._pump_until_complete(data)
+        data.filled_env_slices.clear()
+        data.staging_by_kind.clear()
+        view_id = int(data.view_ids[0])
+        self._enforce_vram_budget(
+            where="render:before_serial_loop", width=data.width, height=data.height
+        )
+        first_submit = True
+        for env_idx in range(instance_count):
+            self._enforce_vram_budget(
+                where=f"render:env_{env_idx}", width=data.width, height=data.height
+            )
+            self._apply_stored_env_pose(data, env_idx)
+            data.staging_env_idx = int(env_idx)
+            pin = dict(data.pending_pin)
+            for aov in aovs:
+                if not first_submit:
+                    data.pending_capture_id = None
+                first_submit = False
+                capture_id = self._submit_aov(view_id, pin, aov)
+                pin["capture_id"] = int(capture_id)
+                data.pending_pin = _pin_values(pin)
+                data.pending_capture_id = int(capture_id)
+                self._pump_until_complete(data)
+            data.filled_env_slices.add(int(env_idx))
+        missing = [idx for idx in range(instance_count) if idx not in data.filled_env_slices]
+        if missing:
+            self._fail(
+                f"serial view did not fill every env slice (missing={missing}); "
+                "refusing to clone env0 into the gaps"
+            )
 
     def _submit_color(self, view_id: int, pin: dict[str, Any]) -> int:
         """Submit the Color AOV. Kept as a named wrapper for R12 fail-injection hooks."""
@@ -1375,13 +1653,13 @@ class O3DERenderer(BaseRenderer):
             rgba = rgba4
         elif rgba.shape[2] > 4:
             rgba = np.ascontiguousarray(rgba[..., :4])
-        batched = np.ascontiguousarray(rgba[None, ...])  # (1, H, W, 4)
+        rgba4 = np.ascontiguousarray(rgba)
         if "rgba" in data.kinds:
-            data.staging_by_kind["rgba"] = batched.copy()
+            self._write_env_staging_slice(data, "rgba", rgba4)
         if "rgb" in data.kinds:
-            data.staging_by_kind["rgb"] = np.ascontiguousarray(batched[..., :3].copy())
+            self._write_env_staging_slice(data, "rgb", np.ascontiguousarray(rgba4[..., :3]))
         copied = dict(copied)
-        copied["_cpu_rgba"] = batched
+        copied["_cpu_rgba"] = rgba4
         return copied
 
     def _copy_staging_depth(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
@@ -1425,12 +1703,12 @@ class O3DERenderer(BaseRenderer):
             )
         except O3DERendererError as exc:
             self._fail(str(exc))
-        batched = np.ascontiguousarray(converted.reshape(1, height, width, 1))
+        plane = np.ascontiguousarray(converted.reshape(height, width, 1))
         for kind in data.kinds:
             if kind in _DEPTH_KINDS:
-                data.staging_by_kind[kind] = batched.copy()
+                self._write_env_staging_slice(data, kind, plane)
         copied = dict(copied)
-        copied["_cpu_depth"] = batched
+        copied["_cpu_depth"] = plane
         return copied
 
     def _verify_descriptor(self, data: O3DERenderData, copied: dict[str, Any]) -> None:
@@ -1488,6 +1766,14 @@ class O3DERenderer(BaseRenderer):
             self._fail(f"pending/completed pin diverged: {data.pending_pin} vs {expected}")
         if data.output_data is None:
             self._fail("read_output requires set_outputs() to have bound Camera buffers")
+        instance_count = int(data.instance_count or 1)
+        expected_slices = set(range(instance_count))
+        if data.filled_env_slices != expected_slices:
+            self._fail(
+                "read_output is missing serial env slices "
+                f"(filled={sorted(data.filled_env_slices)}, expected={list(expected_slices)}); "
+                "refusing to clone env0 or return a partial batch"
+            )
         self._copy_staging_to_device(data)
         self._bind_capture_info(data, camera_data, expected)
         data.pending_pin = None
@@ -1539,6 +1825,8 @@ class O3DERenderer(BaseRenderer):
         data.pending_capture_id = None
         data.completed_pin = None
         data.staging_by_kind.clear()
+        data.filled_env_slices.clear()
+        data.staging_env_idx = 0
         data.provisional_frame_id = None
         self._provisional_frame_id = None
 
