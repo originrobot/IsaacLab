@@ -63,18 +63,36 @@ Phase 1 contract (do not weaken):
   Appendix A.18: ``max_vram_mb`` is a hard cap; exceeding it raises
   ``O3DERendererError`` without lowering the requested resolution.
 
+* R15 / PTC-41 renders multiple Cameras (including different
+  resolutions) through ordered serial ``render_batch``: each Camera
+  keeps its own offscreen View, eight-field frame pin, staging and
+  ``camera.data``. The batch is complete only after every camera
+  finishes. This is not a tiled render product and is not claimed
+  equivalent to Isaac RTX batching. Isolation metadata (view id,
+  width, height) lives on ``O3DERenderData`` / ``camera_data.info``
+  and is not added to the eight Host pin fields.
+
 Frame-id mapping (locked by ``test_r10_o3de_renderer.py``):
 
 * ``pin.frame_id`` is the ``frameId`` argument of
   ``NativeHost.UpdateTransforms(frameId, ...)``.
-* ``pin.frame_id`` equals ``int(Camera._frame[i])`` for every environment
-  ``i`` of this capture. If the per-env values disagree, the renderer
-  fail-closes (Phase 1 does not invent a tiled ``frame_id``).
+* ``pin.frame_id`` is the session-mapped integer submitted as
+  ``UpdateTransforms(frameId)``. Within a reset epoch, that equals
+  ``offset + int(Camera._frame[i])`` for every environment ``i`` of this
+  capture (``offset`` is 0 before any ``reset()``). If the per-env raw
+  ``Camera._frame`` values disagree, the renderer fail-closes (Phase 1
+  does not invent a tiled ``frame_id``).
 * ``Camera._frame`` is the per-environment capture counter
   (``ProxyArray`` of ``wp.int64``, shape ``(N,)``) advanced by
   ``Camera._prepare_camera`` and passed as the ``frame`` argument of
-  ``prepare_capture``. It is **not** required to be numerically equal to
-  ``physics_step_count``.
+  ``prepare_capture``. ``Camera.reset()`` uses ``frame_op=2`` to zero it.
+  It is **not** required to be numerically equal to ``physics_step_count``.
+  NativeHost requires ``frameId`` to strictly increase for the Host
+  session and does not clear that watermark on Isaac ``reset_epoch``, so
+  ``O3DERenderer.reset()`` advances a session offset. The mapped
+  ``pin.frame_id`` stays strictly increasing without weakening the Host
+  invariant or changing ``Camera.py``. A repeated or decreasing mapped
+  id without ``reset()`` is still fail-closed.
 * ``pin.physics_step_count`` is ``SimulationContext.get_physics_step_count()``
   when that API exists, otherwise ``O3DENativeContext.physics_step_count``.
   Both fields are stored on the pin; they must be monotonically
@@ -497,6 +515,7 @@ class O3DERenderData:
     env_orientations: Any = None
     staging_env_idx: int = 0
     filled_env_slices: set[int] = field(default_factory=set)
+    isolation: dict[str, Any] = field(default_factory=dict)
 
 
 def _as_numpy(value: Any, dtype: np.dtype | type = np.float32) -> np.ndarray:
@@ -639,7 +658,7 @@ def query_vram_usage_mb(probe: Any | None = None) -> dict[str, Any]:
 
 
 class O3DERenderer(BaseRenderer):
-    """Phase 1 / 1b O3DE RTX-standard renderer: synchronous CPU readback + serial single View."""
+    """Phase 1 / 1b / R15 O3DE RTX-standard renderer: synchronous CPU readback, serial View, multi-camera batch."""
 
     def __init__(
         self,
@@ -674,6 +693,8 @@ class O3DERenderer(BaseRenderer):
         self._inject_slot_name: str | None = None
         self._inject_pass_hierarchy: list[str] | None = None
         self._provisional_frame_id: int | None = None
+        self._frame_id_offset: int = 0
+        self._last_native_frame_id: int | None = None
         self._stage: Any = None
         self._prepared_num_envs: int | None = None
         self._scene_binding: Any | None = None
@@ -889,8 +910,32 @@ class O3DERenderer(BaseRenderer):
 
     def _resolution(self, spec: Any) -> tuple[int, int]:
         cfg = getattr(spec, "cfg", None)
-        width = self.cfg.offscreen_width or getattr(cfg, "width", None)
-        height = self.cfg.offscreen_height or getattr(cfg, "height", None)
+        camera_width = getattr(cfg, "width", None)
+        camera_height = getattr(cfg, "height", None)
+        override_width = self.cfg.offscreen_width
+        override_height = self.cfg.offscreen_height
+        if (
+            override_width is not None
+            and camera_width is not None
+            and int(override_width) != int(camera_width)
+        ):
+            self._fail(
+                "O3DERendererCfg.offscreen_width="
+                f"{override_width} disagrees with CameraCfg.width={camera_width}; "
+                "refusing to silently resize or merge cameras into one resolution"
+            )
+        if (
+            override_height is not None
+            and camera_height is not None
+            and int(override_height) != int(camera_height)
+        ):
+            self._fail(
+                "O3DERendererCfg.offscreen_height="
+                f"{override_height} disagrees with CameraCfg.height={camera_height}; "
+                "refusing to silently resize or merge cameras into one resolution"
+            )
+        width = camera_width if camera_width is not None else override_width
+        height = camera_height if camera_height is not None else override_height
         if width is None or height is None or int(width) <= 0 or int(height) <= 0:
             self._fail(f"offscreen resolution is missing or non-positive: width={width} height={height}")
         return int(width), int(height)
@@ -919,6 +964,8 @@ class O3DERenderer(BaseRenderer):
                 info[kind] = slot
             # Phase 1: only the frame pin. Never fabricate idToLabels.
             slot["capture"] = dict(pin)
+            if render_data.isolation:
+                slot["isolation"] = dict(render_data.isolation)
             slot.pop("idToLabels", None)
 
     def _typed(self, render_data: Any) -> O3DERenderData:
@@ -1078,6 +1125,12 @@ class O3DERenderer(BaseRenderer):
             instance_count=instance_count,
             serial_single_view=True,
             tiled_render_product=False,
+            isolation={
+                "view_id": int(view_id),
+                "width": int(width),
+                "height": int(height),
+                "kinds": tuple(kinds),
+            },
         )
         self._render_data_objects.append(render_data)
         logger.info(
@@ -1148,12 +1201,22 @@ class O3DERenderer(BaseRenderer):
             )
         else:
             ids, positions, quaternions = empty_transform_buffers()
+        frame_id = int(frame_id)
+        if self._last_native_frame_id is not None and frame_id <= int(self._last_native_frame_id):
+            self._fail(
+                "frame_id must strictly increase for this context "
+                f"(last={self._last_native_frame_id}, got={frame_id})"
+            )
         try:
-            self._host_call("update_transforms", int(frame_id), ids, positions, quaternions)
+            self._host_call("update_transforms", frame_id, ids, positions, quaternions)
         except O3DERendererError:
             raise
         except Exception as exc:  # noqa: BLE001
             self._fail(f"update_transforms failed: {type(exc).__name__}: {exc}")
+        self._last_native_frame_id = frame_id
+
+    def _map_session_frame_id(self, raw: int) -> int:
+        return int(self._frame_id_offset) + int(raw)
 
     def _frame_id_for_transforms(self) -> int:
         pending_ids = [
@@ -1165,7 +1228,7 @@ class O3DERenderer(BaseRenderer):
             if len(set(pending_ids)) != 1:
                 self._fail(f"pending captures disagree on frame_id: {pending_ids}")
             return pending_ids[0]
-        frame_id = int(self._physics_step_count())
+        frame_id = self._map_session_frame_id(int(self._physics_step_count()))
         self._provisional_frame_id = frame_id
         for item in self._render_data_objects:
             if not item.cleaned:
@@ -1372,15 +1435,18 @@ class O3DERenderer(BaseRenderer):
                 "Phase 1 frame_id mapping requires every env of Camera._frame to agree, "
                 f"got {frame_ids.tolist()}"
             )
-        frame_id = int(next(iter(unique)))
+        raw_frame_id = int(next(iter(unique)))
+        frame_id = self._map_session_frame_id(raw_frame_id)
         provisional = data.provisional_frame_id
         if provisional is None:
             provisional = self._provisional_frame_id
         if provisional is not None and int(provisional) != frame_id:
             self._fail(
                 "frame_id mapping mismatch: UpdateTransforms already used "
-                f"frameId={provisional}, but Camera._frame is {frame_id}. "
-                "pin.frame_id must equal both UpdateTransforms(frameId) and Camera._frame."
+                f"frameId={provisional}, but Camera._frame maps to {frame_id} "
+                f"(raw={raw_frame_id}, offset={self._frame_id_offset}). "
+                "pin.frame_id must equal both UpdateTransforms(frameId) and the "
+                "session-mapped Camera._frame."
             )
         pin = {
             "session": self._session_id(),
@@ -1488,9 +1554,143 @@ class O3DERenderer(BaseRenderer):
         raise AssertionError("unreachable")
 
     def render_batch(self, render_data: Sequence[Any]) -> None:
-        # Serial submit+wait per camera. Do not claim the batch is done early.
-        for data in render_data:
-            self.render(data)
+        """Submit+wait each camera in order. The batch completes only after every camera finishes.
+
+        An empty sequence is a no-op (even if the renderer has no live host).
+        Each object must be an ``O3DERenderData`` owned by this renderer and
+        appear once. This is ordered serial execution, not a tiled render
+        product, and is not claimed equivalent to Isaac RTX batching.
+        """
+        items = list(render_data)
+        if not items:
+            return
+        self._require_live()
+        typed: list[O3DERenderData] = []
+        seen: set[int] = set()
+        for raw in items:
+            data = self._typed(raw)
+            ident = id(data)
+            if ident in seen:
+                self._fail(
+                    "render_batch received a repeated render_data object; "
+                    "each camera may appear once"
+                )
+            seen.add(ident)
+            if all(item is not data for item in self._render_data_objects):
+                self._fail("render_batch received render_data not owned by this O3DERenderer")
+            typed.append(data)
+
+        max_width = max(int(item.width) for item in typed)
+        max_height = max(int(item.height) for item in typed)
+        self._enforce_vram_budget(where="render_batch", width=max_width, height=max_height)
+
+        snapshots = {id(item): self._isolation_snapshot(item) for item in typed}
+        completed: list[O3DERenderData] = []
+        for item in typed:
+            self.render(item)
+            # render() leaves pending_capture_id set until read_output(); completion
+            # is the per-camera completed_pin plus staging, not a cleared pending id.
+            if item.completed_pin is None or not item.staging_by_kind:
+                self._fail(
+                    "render_batch: a camera did not complete its frame pin / staging; "
+                    "refusing to claim the batch is complete"
+                )
+            completed.append(item)
+            for other in typed:
+                if other is item:
+                    continue
+                self._assert_isolation_unchanged(other, snapshots[id(other)])
+            snapshots[id(item)] = self._isolation_snapshot(item)
+
+        if len(completed) != len(typed):
+            self._fail(
+                f"render_batch would return with {len(completed)}/{len(typed)} cameras complete; "
+                "refusing to claim the batch is done"
+            )
+        self._assert_batch_mutual_isolation(typed)
+
+    def _isolation_snapshot(self, data: O3DERenderData) -> dict[str, Any]:
+        staging = {kind: (id(buf), np.array(buf, copy=True)) for kind, buf in data.staging_by_kind.items()}
+        outputs: dict[str, np.ndarray] = {}
+        if data.output_data:
+            for kind, buf in data.output_data.items():
+                outputs[kind] = np.array(_as_numpy(buf), copy=True)
+        return {
+            "view_ids": list(data.view_ids),
+            "width": int(data.width),
+            "height": int(data.height),
+            "pending_pin": None if data.pending_pin is None else dict(data.pending_pin),
+            "completed_pin": None if data.completed_pin is None else dict(data.completed_pin),
+            "pending_capture_id": data.pending_capture_id,
+            "staging": staging,
+            "outputs": outputs,
+        }
+
+    def _assert_isolation_unchanged(self, data: O3DERenderData, snapshot: dict[str, Any]) -> None:
+        if (
+            list(data.view_ids) != snapshot["view_ids"]
+            or int(data.width) != snapshot["width"]
+            or int(data.height) != snapshot["height"]
+        ):
+            self._fail(
+                "render_batch mutated another camera's view or resolution "
+                f"(was view_ids={snapshot['view_ids']} {snapshot['width']}x{snapshot['height']}, "
+                f"now view_ids={data.view_ids} {data.width}x{data.height})"
+            )
+        if data.pending_capture_id != snapshot["pending_capture_id"]:
+            self._fail("render_batch mutated another camera's pending_capture_id")
+        pending = data.pending_pin
+        snap_pending = snapshot["pending_pin"]
+        if (pending is None) != (snap_pending is None) or (
+            pending is not None and snap_pending is not None and not _pins_equal(pending, snap_pending)
+        ):
+            self._fail("render_batch mutated another camera's pending frame pin")
+        completed = data.completed_pin
+        snap_completed = snapshot["completed_pin"]
+        if (completed is None) != (snap_completed is None) or (
+            completed is not None and snap_completed is not None and not _pins_equal(completed, snap_completed)
+        ):
+            self._fail("render_batch mutated another camera's completed frame pin")
+        if set(data.staging_by_kind) != set(snapshot["staging"]):
+            self._fail("render_batch mutated another camera's staging kind set")
+        for kind, (buf_id, buf_copy) in snapshot["staging"].items():
+            current = data.staging_by_kind.get(kind)
+            if current is None or id(current) != buf_id or not np.array_equal(current, buf_copy, equal_nan=True):
+                self._fail(f"render_batch overwrote another camera's staging buffer for kind {kind!r}")
+        if data.output_data:
+            for kind, buf_copy in snapshot["outputs"].items():
+                current = np.array(_as_numpy(data.output_data[kind]), copy=False)
+                if not np.array_equal(current, buf_copy, equal_nan=True):
+                    self._fail(f"render_batch overwrote another camera's output_data for kind {kind!r}")
+
+    def _assert_batch_mutual_isolation(self, items: list[O3DERenderData]) -> None:
+        pins: list[dict[str, Any]] = []
+        for item in items:
+            pin = item.completed_pin
+            if pin is None:
+                self._fail("render_batch completed without a per-camera completed_pin")
+            pins.append(pin)
+            isolation = item.isolation or {}
+            view_id = int(item.view_ids[0])
+            if isolation.get("view_id") not in (None, view_id):
+                self._fail(f"camera isolation metadata does not match render_data: {isolation}")
+            if isolation.get("width") not in (None, int(item.width)):
+                self._fail(f"camera isolation width does not match render_data: {isolation}")
+            if isolation.get("height") not in (None, int(item.height)):
+                self._fail(f"camera isolation height does not match render_data: {isolation}")
+        if len({id(pin) for pin in pins}) != len(pins):
+            self._fail("render_batch cameras share a completed_pin object; frame pins must be isolated")
+        capture_ids = [int(pin["capture_id"]) for pin in pins]
+        if len(set(capture_ids)) != len(capture_ids):
+            self._fail(
+                f"render_batch cameras share capture_id values {capture_ids}; pins are not isolated"
+            )
+        view_ids = [int(item.view_ids[0]) for item in items]
+        if len(set(view_ids)) != len(view_ids):
+            self._fail(f"render_batch cameras share view_id values {view_ids}")
+        buffers = [buf for item in items for buf in item.staging_by_kind.values()]
+        if len({id(buf) for buf in buffers}) != len(buffers):
+            self._fail("render_batch cameras share a staging buffer object")
 
     def _context_is_failed(self, ctx: Any) -> bool:
         flag = getattr(ctx, "is_failed", False)
@@ -1829,6 +2029,12 @@ class O3DERenderer(BaseRenderer):
         data.staging_env_idx = 0
         data.provisional_frame_id = None
         self._provisional_frame_id = None
+        # Camera.reset() zeros Camera._frame (frame_op=2). NativeHost keeps
+        # m_lastAcceptedFrameId for the session, so shift the mapping rather
+        # than asking the Host to accept a repeated raw id, and rather than
+        # Close()/Create() or weakening the strictly-increasing invariant.
+        if self._last_native_frame_id is not None:
+            self._frame_id_offset = int(self._last_native_frame_id) + 1
 
     def cleanup(self, render_data: Any) -> None:
         if render_data is None or not isinstance(render_data, O3DERenderData):
