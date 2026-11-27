@@ -3,11 +3,9 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""O3DE renderer configurations.
+"""O3DE renderer configuration and Phase 1 implementation."""
 
-The renderer implementation class is not imported here; R09 only exports the cfg.
-"""
-
+from .o3de_renderer import O3DERenderer
 from .o3de_renderer_cfg import O3DERendererCfg, assert_resolved_o3de_renderer_cfg
 
-__all__ = ["O3DERendererCfg", "assert_resolved_o3de_renderer_cfg"]
+__all__ = ["O3DERenderer", "O3DERendererCfg", "assert_resolved_o3de_renderer_cfg"]

@@ -1,0 +1,1233 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""O3DERenderer: Phase 1 synchronous CPU-readback implementation of ``BaseRenderer``.
+
+This module is the R10 / PTC-36 implementation of ``O3DERenderer(BaseRenderer)``.
+It hangs off ``CameraCfg.renderer_cfg`` via ``O3DERendererCfg.class_type``.
+
+Phase 1 contract (do not weaken):
+
+* Every ``BaseRenderer`` ``@abstractmethod`` is implemented explicitly
+  (erratum C1), including ``prepare_stage`` and ``set_outputs``. The deleted
+  ``prepare_cameras`` hook is not used.
+* ``update_camera`` treats ``orientations`` as ``quat_w_world`` (world camera
+  convention: +X forward / +Y left / +Z up). The Atom change-of-basis is the
+  R02-closed formula ``R_atom = R_world * RotZ(-pi/2)``. The input is **not**
+  OpenGL / USD (-Z forward). The Native Host ``set_offscreen_camera_pose``
+  applies the same basis; this renderer passes the raw ``quat_w_world`` and
+  must not pre-multiply it a second time.
+* One physics step is synchronous. Official Camera order calls
+  ``prepare_capture`` *before* ``update_transforms``; design-doc order is also
+  accepted if ``frame_id`` stays consistent. ``render`` / ``render_batch``
+  submit ``CapturePassAttachmentWithCallback`` and pump only
+  ``NativeHost.Tick`` (never ``sim.step``) until the capture completes or
+  times out. ``read_output`` copies CPU staging onto ``camera_data`` /
+  ``spec.device``. There is no OVRTX-style "return the previous frame".
+* Frame pin fields (all eight, compared field-by-field on ``read_output``):
+  ``session``, ``scene_generation``, ``reset_epoch``,
+  ``camera_config_version``, ``capture_id``, ``frame_id``, ``sim_time``,
+  ``physics_step_count``. A single pending capture is allowed per
+  ``render_data``.
+* Transport is always ``GPU attachment -> CapturePassAttachmentWithCallback
+  -> CPU staging -> explicit copy onto camera_data (spec.device)``. Even when
+  ``spec.device`` is ``cuda:0``, this is a CPU bounce. Zero-copy is not
+  claimed. The Atom callback thread must not write a Camera device tensor
+  and must not re-enter ``Tick``. The observation path never calls
+  ``request_frame_capture``.
+* Fail-closed: pin mismatch, timeout, host failure, unsupported kinds
+  (including ``depth``), non-zero skew, missing custom-frustum support for
+  non-square pixels (A.8 wiring), unconsumed deforming geometry (A.15),
+  runtime calibration changes, and a second pending capture all raise.
+  Failures do not fill zeros or return a stale frame. ``reset`` increments
+  ``reset_epoch`` and drops late callbacks. ``idToLabels`` is never
+  fabricated.
+
+Frame-id mapping (locked by ``test_r10_o3de_renderer.py``):
+
+* ``pin.frame_id`` is the ``frameId`` argument of
+  ``NativeHost.UpdateTransforms(frameId, ...)``.
+* ``pin.frame_id`` equals ``int(Camera._frame[i])`` for every environment
+  ``i`` of this capture. If the per-env values disagree, the renderer
+  fail-closes (Phase 1 does not invent a tiled ``frame_id``).
+* ``Camera._frame`` is the per-environment capture counter
+  (``ProxyArray`` of ``wp.int64``, shape ``(N,)``) advanced by
+  ``Camera._prepare_camera`` and passed as the ``frame`` argument of
+  ``prepare_capture``. It is **not** required to be numerically equal to
+  ``physics_step_count``.
+* ``pin.physics_step_count`` is ``SimulationContext.get_physics_step_count()``
+  when that API exists, otherwise ``O3DENativeContext.physics_step_count``.
+  Both fields are stored on the pin; they must be monotonically
+  non-decreasing and uniquely identify a capture together with ``session`` /
+  ``reset_epoch`` / ``capture_id``.
+* Because official Camera calls ``prepare_capture`` before
+  ``update_transforms``, the production path snapshots ``frame_id`` from
+  ``Camera._frame`` first, then ``update_transforms`` reuses that value.
+  If ``update_transforms`` runs first, it uses ``physics_step_count`` as a
+  provisional ``frame_id``; a later ``prepare_capture`` must present the
+  same integer or the renderer fail-closes.
+
+This module does not start an Atom / Native Host when a context is
+injected (the Phase A fake-host path). A real context is acquired only
+when ``context`` is omitted and a live method needs the host.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import threading
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from isaaclab.renderers.base_renderer import BaseRenderer
+from isaaclab.renderers.output_contract import RenderBufferKind, RenderBufferSpec
+from isaaclab_o3de.renderers.o3de_renderer_cfg import O3DERendererCfg
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import torch
+    import warp as wp
+
+    from isaaclab.renderers.camera_render_spec import CameraRenderSpec
+    from isaaclab.sensors.camera.camera_data import CameraData
+    from isaaclab.sim import SimulationContext
+    from isaaclab.utils.warp import ProxyArray
+
+logger = logging.getLogger(__name__)
+
+FRAME_PIN_FIELDS: tuple[str, ...] = (
+    "session",
+    "scene_generation",
+    "reset_epoch",
+    "camera_config_version",
+    "capture_id",
+    "frame_id",
+    "sim_time",
+    "physics_step_count",
+)
+
+# RotZ(-pi/2) as xyzw. R02 closed: q_basis ~= (0, 0, -0.70710677, 0.70710677).
+ATOM_BASIS_QUAT_XYZW: tuple[float, float, float, float] = (
+    0.0,
+    0.0,
+    -0.70710677,
+    0.70710677,
+)
+
+OFFSCREEN_AOV_COLOR: int = 1
+OFFSCREEN_AOV_DEPTH_LINEAR: int = 2
+
+_QUAT_NORM_TOL = 1.0e-4
+_SKEW_EPS = 1.0e-6
+_INTRINSICS_EPS = 1.0e-5
+_APERTURE_OFFSET_EPS = 1.0e-4
+_PIXEL_ASPECT_REL_EPS = 1.0e-4
+_DEFAULT_CLIPPING = (0.1, 20.0)
+_PHASE1_KINDS = frozenset({"rgb", "rgba"})
+
+
+class O3DERendererError(RuntimeError):
+    """Fail-closed error from :class:`O3DERenderer`. Never used to paper over a missed frame."""
+
+
+def rot_z_neg_half_pi_matrix() -> np.ndarray:
+    """Return the R02 change-of-basis ``RotZ(-pi/2)`` as a ``(3, 3)`` float64 matrix.
+
+    ::
+
+        C = [[ 0, 1, 0],
+             [-1, 0, 0],
+             [ 0, 0, 1]]
+
+    so that ``R_atom = R_world @ C``. Atom's identity faces +Y with +Z up
+    and +X right; after this basis, identity ``quat_w_world`` looks along
+    world +X with +Z up and +Y left.
+    """
+    return np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def atom_basis_quat_xyzw() -> np.ndarray:
+    """Return the xyzw quaternion of ``RotZ(-pi/2)`` (R02 ``q_basis``)."""
+    return np.array(ATOM_BASIS_QUAT_XYZW, dtype=np.float64)
+
+
+def multiply_quat_xyzw(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Hamilton product ``q1 * q2`` for xyzw quaternions (apply ``q2`` first).
+
+    This matches ``AZ::Quaternion`` multiplication used by
+    ``NativeHost::SetOffscreenCameraPose`` (``quatAtom = quatWorld * quatBasis``).
+    """
+    x1, y1, z1, w1 = (float(v) for v in np.asarray(q1, dtype=np.float64).reshape(4))
+    x2, y2, z2, w2 = (float(v) for v in np.asarray(q2, dtype=np.float64).reshape(4))
+    return np.array(
+        [
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        ],
+        dtype=np.float64,
+    )
+
+
+def normalize_quat_xyzw(q: np.ndarray) -> np.ndarray:
+    """Normalize an xyzw quaternion; raise if the norm is not near 1."""
+    q = np.asarray(q, dtype=np.float64).reshape(4)
+    norm = float(np.linalg.norm(q))
+    if not math.isfinite(norm) or abs(norm * norm - 1.0) > _QUAT_NORM_TOL:
+        raise O3DERendererError(
+            f"camera quaternion is not unit length (xyzw, tolerance {_QUAT_NORM_TOL}): {q} norm={norm}"
+        )
+    return q / norm
+
+
+def world_quat_to_atom_quat(quat_w_world_xyzw: np.ndarray) -> np.ndarray:
+    """Convert ``quat_w_world`` (xyzw) to the quaternion applied to Atom.
+
+    Erratum C2 / appendix A.7 (R02 Pass)::
+
+        R_atom = R_world * RotZ(-pi/2)
+        q_atom = normalize(q_world * q_basis)
+        q_basis ~= (0, 0, -0.70710677, 0.70710677)
+
+    The input is world-convention (+X forward / +Z up / +Y left), not OpenGL.
+    Translation is unchanged (``T_atom = p_world``). This helper is for
+    documentation, logging, and tests. The renderer still sends the raw
+    ``quat_w_world`` to ``set_offscreen_camera_pose``, which applies the
+    same formula in C++; pre-converting here would double-apply the basis.
+    """
+    q_world = normalize_quat_xyzw(quat_w_world_xyzw)
+    q_basis = normalize_quat_xyzw(atom_basis_quat_xyzw())
+    return normalize_quat_xyzw(multiply_quat_xyzw(q_world, q_basis))
+
+
+def pinhole_frustum_planes(
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    near_z: float,
+    width: int,
+    height: int,
+) -> tuple[float, float, float, float]:
+    """Return ``(left, right, bottom, top)`` at the near plane (R02 formula).
+
+    Image convention: ``u`` right, ``v`` down. After Atom
+    ``SetCameraTransform``, view space is x right, y up, look -Z::
+
+        u = fx * (x / -z) + cx
+        v = fy * (-y / -z) + cy
+        left   = near * (0     - cx) / fx
+        right  = near * (width - cx) / fx
+        bottom = near * (cy - height) / fy
+        top    = near * (cy - 0)      / fy
+
+    These planes are then written with reverse-Z ``MakeFrustumMatrixRH``.
+    Non-square pixels (``fx != fy``) must keep ``fy``; stretching to a
+    square-pixel FOV is fail-closed.
+    """
+    if not (math.isfinite(fx) and fx > 0.0 and math.isfinite(fy) and fy > 0.0):
+        raise O3DERendererError(f"projection requires finite fx,fy>0, got fx={fx} fy={fy}")
+    if not (math.isfinite(cx) and math.isfinite(cy)):
+        raise O3DERendererError(f"projection requires finite cx,cy, got cx={cx} cy={cy}")
+    if not (math.isfinite(near_z) and near_z > 0.0):
+        raise O3DERendererError(f"projection requires 0<near, got near={near_z}")
+    if width <= 0 or height <= 0:
+        raise O3DERendererError(f"projection width and height must be positive, got {width}x{height}")
+    left = near_z * (0.0 - cx) / fx
+    right = near_z * (float(width) - cx) / fx
+    bottom = near_z * (cy - float(height)) / fy
+    top = near_z * (cy - 0.0) / fy
+    if not (right > left and top > bottom):
+        raise O3DERendererError(
+            "computed view frustum is degenerate (check fx,fy,cx,cy,width,height): "
+            f"l={left} r={right} b={bottom} t={top}"
+        )
+    return float(left), float(right), float(bottom), float(top)
+
+
+def pixels_are_square(fx: float, fy: float) -> bool:
+    """Return True when ``fx`` and ``fy`` agree within the R02 relative tolerance."""
+    return abs(fx - fy) <= _PIXEL_ASPECT_REL_EPS * (abs(fx) + abs(fy) + 1.0)
+
+
+def parse_intrinsics_matrix(matrix: np.ndarray) -> tuple[float, float, float, float]:
+    """Parse a 3x3 pinhole K; non-zero skew is fail-closed."""
+    k = np.asarray(matrix, dtype=np.float64).reshape(3, 3)
+    skew = float(k[0, 1])
+    if abs(skew) > _SKEW_EPS:
+        raise O3DERendererError(
+            f"non-zero intrinsic skew {skew} is not supported by O3DERenderer in Phase 1; fail-closed."
+        )
+    fx, fy, cx, cy = float(k[0, 0]), float(k[1, 1]), float(k[0, 2]), float(k[1, 2])
+    if not (math.isfinite(fx) and fx > 0.0 and math.isfinite(fy) and fy > 0.0):
+        raise O3DERendererError(f"intrinsic fx,fy must be finite and >0, got fx={fx} fy={fy}")
+    return fx, fy, cx, cy
+
+
+def as_contiguous_transform_buffers(
+    ids: np.ndarray,
+    positions: np.ndarray,
+    quaternions: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Pack body poses to the live ``NativeHost.update_transforms`` buffer contract.
+
+    ``NativeHostPython.cpp`` ``NativeUpdateTransforms`` acquires the buffers with
+    ``PyBUF_ND | PyBUF_C_CONTIGUOUS | PyBUF_FORMAT`` and requires:
+
+    * ``ids``: ndim 1, shape ``(N,)``, format ``q`` (int64, itemsize 8)
+    * ``positions``: ndim 2, shape ``(N, 3)``, format ``f`` (float32, itemsize 4)
+    * ``quaternions``: ndim 2, shape ``(N, 4)``, format ``f`` (float32, itemsize 4)
+
+    A packed 1-D ``positions`` / ``quaternions`` view is rejected by the binding
+    (``positions must have ndim 2``). Empty batches use ``N=0`` with shapes
+    ``(0,)``, ``(0, 3)``, ``(0, 4)``.
+    """
+    id_arr = np.ascontiguousarray(np.asarray(ids, dtype=np.int64).reshape(-1))
+    count = int(id_arr.shape[0])
+    try:
+        pos_arr = np.ascontiguousarray(np.asarray(positions, dtype=np.float32).reshape(count, 3))
+        quat_arr = np.ascontiguousarray(np.asarray(quaternions, dtype=np.float32).reshape(count, 4))
+    except ValueError as exc:
+        raise O3DERendererError(
+            "transform buffer length mismatch: "
+            f"ids={count} positions={np.asarray(positions).shape} "
+            f"quaternions={np.asarray(quaternions).shape}"
+        ) from exc
+    if pos_arr.shape != (count, 3) or quat_arr.shape != (count, 4):
+        raise O3DERendererError(
+            f"transform buffer shape mismatch: ids={id_arr.shape} "
+            f"positions={pos_arr.shape} quaternions={quat_arr.shape}"
+        )
+    if not id_arr.flags.c_contiguous or not pos_arr.flags.c_contiguous or not quat_arr.flags.c_contiguous:
+        raise O3DERendererError("transform buffers must be C-contiguous")
+    return id_arr, pos_arr, quat_arr
+
+
+def empty_transform_buffers() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Empty ``N=0`` batch matching the same native ``update_transforms`` contract."""
+    return as_contiguous_transform_buffers(
+        np.empty((0,), dtype=np.int64),
+        np.empty((0, 3), dtype=np.float32),
+        np.empty((0, 4), dtype=np.float32),
+    )
+
+@dataclass
+class O3DERenderData:
+    """Renderer-owned state for one Camera / ``CameraRenderSpec``."""
+
+    spec: Any
+    view_ids: list[int]
+    width: int
+    height: int
+    kinds: tuple[str, ...]
+    output_data: dict[str, Any] | None = None
+    camera_config_version: int = 1
+    frozen_intrinsics: list[tuple[float, float, float, float] | None] | None = None
+    clipping_range: tuple[float, float] = _DEFAULT_CLIPPING
+    pending_pin: dict[str, Any] | None = None
+    pending_capture_id: int | None = None
+    provisional_frame_id: int | None = None
+    completed_pin: dict[str, Any] | None = None
+    staging_by_kind: dict[str, np.ndarray] = field(default_factory=dict)
+    last_pose_info: list[dict[str, Any] | None] = field(default_factory=list)
+    last_proj_info: list[dict[str, Any] | None] = field(default_factory=list)
+    discarded_capture_ids: set[int] = field(default_factory=set)
+    cleaned: bool = False
+
+
+def _as_numpy(value: Any, dtype: np.dtype | type = np.float32) -> np.ndarray:
+    """Copy ``value`` (ProxyArray / tensor / array) onto a CPU numpy array."""
+    if value is None:
+        raise O3DERendererError("expected an array, got None")
+    torch_view = getattr(value, "torch", None)
+    if torch_view is not None and not callable(torch_view):
+        return torch_view.detach().cpu().numpy().astype(dtype, copy=True)
+    if hasattr(value, "detach") and hasattr(value, "cpu"):
+        return value.detach().cpu().numpy().astype(dtype, copy=True)
+    if hasattr(value, "numpy") and not isinstance(value, np.ndarray):
+        try:
+            return np.asarray(value.numpy(), dtype=dtype)
+        except TypeError:
+            pass
+    return np.asarray(value, dtype=dtype)
+
+
+def _pin_values(pin: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a frame pin to the eight canonical fields."""
+    out: dict[str, Any] = {}
+    for name in FRAME_PIN_FIELDS:
+        if name not in pin:
+            raise O3DERendererError(f"frame pin is missing field {name!r}: {pin}")
+        value = pin[name]
+        out[name] = float(value) if name == "sim_time" else int(value)
+    return out
+
+
+def _pins_equal(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
+    left = _pin_values(expected)
+    right = _pin_values(actual)
+    for name in FRAME_PIN_FIELDS:
+        if name == "sim_time":
+            if not math.isclose(left[name], right[name], rel_tol=0.0, abs_tol=1e-12):
+                return False
+        elif int(left[name]) != int(right[name]):
+            return False
+    return True
+
+
+class O3DERenderer(BaseRenderer):
+    """Phase 1 O3DE RTX-standard renderer: synchronous CPU readback + frame pin."""
+
+    def __init__(
+        self,
+        cfg: O3DERendererCfg,
+        *,
+        sim: SimulationContext,
+        context: Any | None = None,
+    ) -> None:
+        if not isinstance(cfg, O3DERendererCfg):
+            raise TypeError(f"O3DERenderer requires O3DERendererCfg, got {type(cfg).__name__}")
+        cfg.validate_config()
+        super().__init__(cfg, sim=sim)
+        self.cfg: O3DERendererCfg = cfg
+        self._context = context
+        self._owns_lease = False
+        self._lease: Any | None = None
+        self._closed = False
+        self._failed = False
+        self._fail_reason: str | None = None
+        self._reset_epoch = 0
+        self._next_view_id = 1
+        self._render_data_objects: list[O3DERenderData] = []
+        self._pending_body_ids: np.ndarray | None = None
+        self._pending_body_positions: np.ndarray | None = None
+        self._pending_body_quaternions: np.ndarray | None = None
+        self._pending_deforming_geometry: list[Any] | None = None
+        self._main_thread_id = threading.get_ident()
+        self._request_frame_capture_calls = 0
+        self._provisional_frame_id: int | None = None
+        self._stage: Any = None
+        self._prepared_num_envs: int | None = None
+
+    def _fail(self, reason: str, *, sticky: bool = True) -> None:
+        if sticky:
+            self._failed = True
+            self._fail_reason = reason
+            logger.error("O3DERenderer fail-closed: %s", reason)
+        else:
+            logger.error("O3DERenderer error: %s", reason)
+        raise O3DERendererError(reason)
+
+    def _require_live(self) -> None:
+        if self._closed:
+            self._fail("O3DERenderer is closed; refusing further observation I/O")
+        if self._failed:
+            raise O3DERendererError(
+                f"O3DERenderer is fail-closed ({self._fail_reason}); refusing to return a frame"
+            )
+
+    def _ensure_context(self) -> Any:
+        if self._context is not None:
+            return self._context
+        # Real Native Host acquire path (Phase B). Phase A tests always inject a
+        # context so this branch is never taken and NativeHost.Create is not called.
+        from isaaclab_o3de.native_context import ContextHolderKind, O3DENativeContext
+
+        kwargs: dict[str, Any] = {
+            "allow_create_host": bool(self.cfg.allow_create_host),
+            "holder": ContextHolderKind.RENDERER,
+        }
+        if self.cfg.engine_path:
+            kwargs["engine_path"] = self.cfg.engine_path
+        if self.cfg.project_path:
+            kwargs["project_path"] = self.cfg.project_path
+        if self.cfg.profile_bin_path:
+            kwargs["profile_bin_path"] = self.cfg.profile_bin_path
+        if self.cfg.project_build_path:
+            kwargs["project_build_path"] = self.cfg.project_build_path
+        if self.cfg.log_path:
+            kwargs["log_path"] = self.cfg.log_path
+        if hasattr(O3DENativeContext, "acquire_lease"):
+            self._lease = O3DENativeContext.acquire_lease(**kwargs)
+            self._context = getattr(self._lease, "context", None) or getattr(self._lease, "_context")
+        else:
+            self._context = O3DENativeContext.acquire(**kwargs)
+        self._owns_lease = True
+        return self._context
+
+    def _host_has(self, name: str) -> bool:
+        ctx = self._ensure_context()
+        if hasattr(ctx, name):
+            return True
+        module = ctx.native_module() if hasattr(ctx, "native_module") else None
+        return module is not None and hasattr(module, name)
+
+    def _host_call(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        ctx = self._ensure_context()
+        if hasattr(ctx, name):
+            return getattr(ctx, name)(*args, **kwargs)
+        module = ctx.native_module() if hasattr(ctx, "native_module") else None
+        if module is not None and hasattr(module, name):
+            return getattr(module, name)(*args, **kwargs)
+        self._fail(
+            f"Native Host API {name!r} is missing; O3DERenderer cannot silently skip this call"
+        )
+        raise AssertionError("unreachable")
+
+    def request_frame_capture(self, *args: Any, **kwargs: Any) -> None:
+        """Intentionally not an observation API. Calling this is fail-closed."""
+        self._request_frame_capture_calls += 1
+        self._fail("request_frame_capture is not an observation path; refusing to start")
+
+    def _physics_step_count(self) -> int:
+        getter = getattr(self._sim, "get_physics_step_count", None)
+        if callable(getter):
+            return int(getter())
+        ctx = self._context
+        if ctx is not None and hasattr(ctx, "physics_step_count"):
+            return int(ctx.physics_step_count)
+        self._fail("cannot resolve physics_step_count from SimulationContext or Native Context")
+        raise AssertionError("unreachable")
+
+    def _sim_time(self) -> float:
+        sim = self._sim
+        for name in ("get_sim_time", "get_simulation_time", "current_time"):
+            value = getattr(sim, name, None)
+            if callable(value):
+                return float(value())
+            if isinstance(value, (int, float)):
+                return float(value)
+        dt_getter = getattr(sim, "get_physics_dt", None)
+        if callable(dt_getter):
+            return float(self._physics_step_count()) * float(dt_getter())
+        self._fail("cannot resolve sim_time from SimulationContext; refusing to use wall-clock time")
+        raise AssertionError("unreachable")
+
+    def _session_id(self) -> int:
+        ctx = self._ensure_context()
+        return int(ctx.session_id) if hasattr(ctx, "session_id") else 0
+
+    def _scene_generation(self) -> int:
+        ctx = self._ensure_context()
+        return int(ctx.scene_generation) if hasattr(ctx, "scene_generation") else 0
+
+    def _clipping_range(self, spec: Any) -> tuple[float, float]:
+        cfg = getattr(spec, "cfg", None)
+        spawn = getattr(cfg, "spawn", None) if cfg is not None else None
+        clipping = getattr(spawn, "clipping_range", None) if spawn is not None else None
+        if clipping is None:
+            return _DEFAULT_CLIPPING
+        near_z, far_z = float(clipping[0]), float(clipping[1])
+        if not (near_z > 0.0 and far_z > near_z):
+            self._fail(f"invalid clipping_range={clipping}; refusing to start")
+        return near_z, far_z
+
+    def _resolution(self, spec: Any) -> tuple[int, int]:
+        cfg = getattr(spec, "cfg", None)
+        width = self.cfg.offscreen_width or getattr(cfg, "width", None)
+        height = self.cfg.offscreen_height or getattr(cfg, "height", None)
+        if width is None or height is None or int(width) <= 0 or int(height) <= 0:
+            self._fail(f"offscreen resolution is missing or non-positive: width={width} height={height}")
+        return int(width), int(height)
+
+    def _requested_kinds(self, spec: Any) -> tuple[str, ...]:
+        cfg = getattr(spec, "cfg", None)
+        data_types = list(getattr(cfg, "data_types", None) or ["rgb"])
+        unsupported = [name for name in data_types if name not in _PHASE1_KINDS]
+        if unsupported:
+            self._fail(
+                "Renderer O3DERendererCfg only supports data types ['rgb', 'rgba'], "
+                f"but the camera is configured with unsupported types: {unsupported}."
+            )
+        return tuple(data_types)
+
+    def _bind_capture_info(self, render_data: O3DERenderData, camera_data: Any, pin: dict[str, Any]) -> None:
+        info = getattr(camera_data, "info", None)
+        if info is None:
+            camera_data.info = {}
+            info = camera_data.info
+        for kind in render_data.kinds:
+            slot = info.setdefault(kind, {})
+            if not isinstance(slot, dict):
+                slot = {}
+                info[kind] = slot
+            # Phase 1: only the frame pin. Never fabricate idToLabels.
+            slot["capture"] = dict(pin)
+            slot.pop("idToLabels", None)
+
+    def _typed(self, render_data: Any) -> O3DERenderData:
+        if not isinstance(render_data, O3DERenderData):
+            self._fail(f"render_data is not owned by O3DERenderer: {type(render_data)!r}")
+        if render_data.cleaned:
+            self._fail("render_data has been cleaned up")
+        return render_data
+
+    # ------------------------------------------------------------------
+    # BaseRenderer: construction / stage / outputs (C1)
+    # ------------------------------------------------------------------
+    def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
+        return dict(self.cfg.supported_output_types())
+
+    def initialize(self) -> None:
+        self._require_live()
+        if self._context is None:
+            self._ensure_context()
+
+    def prepare_stage(self, stage: Any, num_envs: int) -> None:
+        """Explicit C1 implementation. Stage may be ``None``; no ``prepare_cameras``."""
+        self._require_live()
+        if int(num_envs) <= 0:
+            self._fail(f"prepare_stage received non-positive num_envs={num_envs}")
+        self._stage = stage
+        self._prepared_num_envs = int(num_envs)
+        if self._context is None:
+            self._ensure_context()
+
+    def create_render_data(self, spec: CameraRenderSpec) -> O3DERenderData:
+        self._require_live()
+        kinds = self._requested_kinds(spec)
+        width, height = self._resolution(spec)
+        view_count = int(getattr(spec, "view_count", 0) or getattr(spec, "num_instances", 0) or 1)
+        if view_count <= 0:
+            self._fail(f"CameraRenderSpec.view_count must be positive, got {view_count}")
+        ctx = self._ensure_context()
+        view_ids: list[int] = []
+        for _ in range(view_count):
+            view_id = self._next_view_id
+            self._next_view_id += 1
+            try:
+                ctx.create_offscreen_view(view_id, width, height)
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"create_offscreen_view failed: {type(exc).__name__}: {exc}")
+            view_ids.append(view_id)
+        render_data = O3DERenderData(
+            spec=spec,
+            view_ids=view_ids,
+            width=width,
+            height=height,
+            kinds=kinds,
+            clipping_range=self._clipping_range(spec),
+            frozen_intrinsics=[None] * view_count,
+            last_pose_info=[None] * view_count,
+            last_proj_info=[None] * view_count,
+        )
+        self._render_data_objects.append(render_data)
+        return render_data
+
+    def set_outputs(self, render_data: Any, output_data: dict[str, ProxyArray]) -> None:
+        """Explicit C1 implementation: bind Camera-owned ProxyArray buffers."""
+        self._require_live()
+        data = self._typed(render_data)
+        if not isinstance(output_data, dict) or not output_data:
+            self._fail("set_outputs requires a non-empty output_data mapping")
+        unknown = [name for name in output_data if name not in _PHASE1_KINDS]
+        if unknown:
+            self._fail(
+                f"O3DERenderer does not deliver {unknown} in Phase 1; "
+                "depth and other kinds are not claimed."
+            )
+        for name in data.kinds:
+            if name not in output_data:
+                self._fail(f"set_outputs is missing a buffer for requested kind {name!r}")
+        data.output_data = output_data
+
+    # ------------------------------------------------------------------
+    # Scene updates
+    # ------------------------------------------------------------------
+    def set_pending_body_transforms(self, ids: Any, positions: Any, quaternions: Any) -> None:
+        """Test / SDP hook: body poses consumed by the next ``update_transforms``."""
+        self._pending_body_ids = np.asarray(ids, dtype=np.int64).reshape(-1)
+        self._pending_body_positions = np.asarray(positions, dtype=np.float32).reshape(-1, 3)
+        self._pending_body_quaternions = np.asarray(quaternions, dtype=np.float32).reshape(-1, 4)
+
+    def notify_deforming_geometry(self, items: Sequence[Any]) -> None:
+        """Record deforming meshes that must be consumed (appendix A.15).
+
+        Phase 1 has no Atom deforming-mesh consumption path (A.15 is still
+        unverified). If any item is still pending when ``update_geometries``
+        runs, the renderer fail-closes rather than silently dropping it.
+        """
+        self._pending_deforming_geometry = list(items)
+
+    def update_transforms(self) -> None:
+        self._require_live()
+        frame_id = self._frame_id_for_transforms()
+        if self._pending_body_ids is None or len(self._pending_body_ids) == 0:
+            ids, positions, quaternions = empty_transform_buffers()
+        else:
+            ids, positions, quaternions = as_contiguous_transform_buffers(
+                self._pending_body_ids,
+                self._pending_body_positions,
+                self._pending_body_quaternions,
+            )
+        try:
+            self._host_call("update_transforms", int(frame_id), ids, positions, quaternions)
+        except O3DERendererError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"update_transforms failed: {type(exc).__name__}: {exc}")
+
+    def _frame_id_for_transforms(self) -> int:
+        pending_ids = [
+            int(item.pending_pin["frame_id"])
+            for item in self._render_data_objects
+            if item.pending_pin is not None and not item.cleaned
+        ]
+        if pending_ids:
+            if len(set(pending_ids)) != 1:
+                self._fail(f"pending captures disagree on frame_id: {pending_ids}")
+            return pending_ids[0]
+        frame_id = int(self._physics_step_count())
+        self._provisional_frame_id = frame_id
+        for item in self._render_data_objects:
+            if not item.cleaned:
+                item.provisional_frame_id = frame_id
+        return frame_id
+
+    def update_geometries(self) -> None:
+        self._require_live()
+        pending = self._pending_deforming_geometry
+        if pending:
+            self._fail(
+                "appendix A.15: deforming geometry was published but O3DE has no "
+                "consumption path in Phase 1; refusing to silently drop it "
+                f"(items={len(pending)})"
+            )
+
+    def update_camera(
+        self,
+        render_data: Any,
+        positions: ProxyArray,
+        orientations: ProxyArray,
+        intrinsics: ProxyArray,
+    ) -> None:
+        self._require_live()
+        data = self._typed(render_data)
+        pos = _as_numpy(positions, np.float32).reshape(-1, 3)
+        quat = _as_numpy(orientations, np.float32).reshape(-1, 4)
+        k_all = _as_numpy(intrinsics, np.float32).reshape(-1, 3, 3)
+        if not (len(pos) == len(quat) == len(k_all) == len(data.view_ids)):
+            self._fail(
+                "update_camera batch size must match offscreen views: "
+                f"pos={len(pos)} quat={len(quat)} K={len(k_all)} views={len(data.view_ids)}"
+            )
+        logger.info(
+            "O3DERenderer.update_camera convention=world quat_w_world "
+            "(+X forward / +Y left / +Z up); applying fixed RotZ(-pi/2) on the "
+            "Native Host via set_offscreen_camera_pose. Input is not treated as OpenGL."
+        )
+        near_z, far_z = data.clipping_range
+        for index, view_id in enumerate(data.view_ids):
+            q_world = quat[index]
+            normalize_quat_xyzw(q_world)
+            q_atom = world_quat_to_atom_quat(q_world)
+            try:
+                pose_info = self._host_call(
+                    "set_offscreen_camera_pose",
+                    int(view_id),
+                    np.ascontiguousarray(pos[index], dtype=np.float32),
+                    np.ascontiguousarray(q_world, dtype=np.float32),
+                )
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"set_offscreen_camera_pose failed: {type(exc).__name__}: {exc}")
+            if isinstance(pose_info, dict):
+                convention = pose_info.get("input_convention")
+                quat_name = pose_info.get("input_quat_name")
+                if convention not in (None, "world") or quat_name not in (None, "quat_w_world"):
+                    self._fail(
+                        "set_offscreen_camera_pose did not record convention=world / "
+                        f"quat_w_world: {pose_info}"
+                    )
+                data.last_pose_info[index] = pose_info
+            else:
+                data.last_pose_info[index] = {
+                    "input_convention": "world",
+                    "input_quat_name": "quat_w_world",
+                    "change_of_basis": "R_atom = R_world * RotZ(-pi/2); translation unchanged",
+                    "applied_quat_xyzw": q_atom.astype(np.float32).tolist(),
+                    "input_quat_xyzw": q_world.astype(np.float32).tolist(),
+                    "input_pos_xyz": pos[index].astype(np.float32).tolist(),
+                }
+            fx, fy, cx, cy = parse_intrinsics_matrix(k_all[index])
+            self._apply_projection(data, index, view_id, fx, fy, cx, cy, near_z, far_z)
+
+    def _apply_projection(
+        self,
+        data: O3DERenderData,
+        index: int,
+        view_id: int,
+        fx: float,
+        fy: float,
+        cx: float,
+        cy: float,
+        near_z: float,
+        far_z: float,
+    ) -> None:
+        frozen = data.frozen_intrinsics[index] if data.frozen_intrinsics is not None else None
+        current = (fx, fy, cx, cy)
+        if frozen is not None:
+            if any(abs(a - b) > _INTRINSICS_EPS for a, b in zip(frozen, current, strict=True)):
+                self._fail(
+                    "runtime intrinsic changes must go through update_camera_intrinsics; "
+                    "Phase 1 freezes calibration after the first update_camera "
+                    f"(frozen={frozen}, got={current})"
+                )
+            return
+        # A.8: non-square pixels must go through the verified MakeFrustumMatrixRH
+        # formula. If the host cannot apply a custom frustum, fail-closed — do
+        # not stretch fy to fx.
+        planes = pinhole_frustum_planes(fx, fy, cx, cy, near_z, data.width, data.height)
+        square = pixels_are_square(fx, fy)
+        try:
+            info = self._host_call(
+                "set_offscreen_camera_projection",
+                int(view_id),
+                float(fx),
+                float(fy),
+                float(cx),
+                float(cy),
+                float(near_z),
+                float(far_z),
+                int(data.width),
+                int(data.height),
+            )
+        except O3DERendererError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if not square:
+                self._fail(
+                    "appendix A.8: non-square pixels (fx != fy) are not closed on this "
+                    f"host path ({type(exc).__name__}: {exc}); refusing to stretch the image"
+                )
+            self._fail(f"set_offscreen_camera_projection failed: {type(exc).__name__}: {exc}")
+        if not isinstance(info, dict):
+            if not square:
+                self._fail(
+                    "appendix A.8: non-square pixels require a custom MakeFrustumMatrixRH "
+                    "projection; the host returned no descriptor. Fail-closed."
+                )
+            info = {}
+        if not square and (info.get("used_custom_frustum") is False or info.get("square_pixels") is True):
+            self._fail(
+                "appendix A.8: non-square pixels (fx != fy) were not applied as a "
+                f"custom frustum (used_custom_frustum={info.get('used_custom_frustum')}, "
+                f"square_pixels={info.get('square_pixels')}); refusing to stretch the image"
+            )
+        info = dict(info)
+        info.setdefault("left", planes[0])
+        info.setdefault("right", planes[1])
+        info.setdefault("bottom", planes[2])
+        info.setdefault("top", planes[3])
+        info.setdefault("fx", fx)
+        info.setdefault("fy", fy)
+        info.setdefault("cx", cx)
+        info.setdefault("cy", cy)
+        data.last_proj_info[index] = info
+        if data.frozen_intrinsics is not None:
+            data.frozen_intrinsics[index] = current
+
+    def update_camera_intrinsics(self, render_data: Any, intrinsics: wp.array, parameters: wp.array) -> None:
+        """Phase 1 freezes calibration: any runtime change is fail-closed."""
+        self._require_live()
+        data = self._typed(render_data)
+        k_all = _as_numpy(intrinsics, np.float32).reshape(-1, 3, 3)
+        params = _as_numpy(parameters, np.float32)
+        if params.ndim == 2 and params.shape[0] == 5:
+            offsets = params[3:5]
+            if np.any(np.abs(offsets) > _APERTURE_OFFSET_EPS):
+                self._fail(
+                    f"aperture offset {offsets} is not supported by O3DERenderer in Phase 1; fail-closed."
+                )
+        for index, matrix in enumerate(k_all):
+            current = parse_intrinsics_matrix(matrix)
+            frozen = None
+            if data.frozen_intrinsics is not None and index < len(data.frozen_intrinsics):
+                frozen = data.frozen_intrinsics[index]
+            if frozen is None:
+                self._fail(
+                    "update_camera_intrinsics was called before update_camera froze calibration; "
+                    "Phase 1 refuses a runtime calibration write"
+                )
+            if any(abs(a - b) > _INTRINSICS_EPS for a, b in zip(frozen, current, strict=True)):
+                self._fail(
+                    "O3DERenderer does not support runtime camera calibration in Phase 1 "
+                    f"(frozen={frozen}, got={current})"
+                )
+
+    # ------------------------------------------------------------------
+    # Capture / render / read
+    # ------------------------------------------------------------------
+    def prepare_capture(self, render_data: Any, camera_data: CameraData, frame: ProxyArray) -> None:
+        self._require_live()
+        data = self._typed(render_data)
+        if data.pending_pin is not None or data.pending_capture_id is not None:
+            self._fail("single-pending-capture invariant violated: a capture is already pending")
+        frame_ids = _as_numpy(frame, np.int64).reshape(-1)
+        if frame_ids.size == 0:
+            self._fail("prepare_capture received an empty Camera._frame")
+        unique = {int(v) for v in frame_ids.tolist()}
+        if len(unique) != 1:
+            self._fail(
+                "Phase 1 frame_id mapping requires every env of Camera._frame to agree, "
+                f"got {frame_ids.tolist()}"
+            )
+        frame_id = int(next(iter(unique)))
+        provisional = data.provisional_frame_id
+        if provisional is None:
+            provisional = self._provisional_frame_id
+        if provisional is not None and int(provisional) != frame_id:
+            self._fail(
+                "frame_id mapping mismatch: UpdateTransforms already used "
+                f"frameId={provisional}, but Camera._frame is {frame_id}. "
+                "pin.frame_id must equal both UpdateTransforms(frameId) and Camera._frame."
+            )
+        pin = {
+            "session": self._session_id(),
+            "scene_generation": self._scene_generation(),
+            "reset_epoch": int(self._reset_epoch),
+            "camera_config_version": int(data.camera_config_version),
+            "capture_id": 0,
+            "frame_id": frame_id,
+            "sim_time": self._sim_time(),
+            "physics_step_count": self._physics_step_count(),
+        }
+        data.pending_pin = _pin_values(pin)
+        data.completed_pin = None
+        data.staging_by_kind.clear()
+        self._bind_capture_info(data, camera_data, data.pending_pin)
+
+    def render(self, render_data: Any) -> None:
+        self._require_live()
+        data = self._typed(render_data)
+        if data.pending_pin is None:
+            self._fail("render() requires prepare_capture() to have snapshotted a frame pin")
+        if data.pending_capture_id is not None:
+            self._fail("single-pending-capture invariant violated: render() already submitted a capture")
+        if data.output_data is None:
+            self._fail("render() requires set_outputs() to have bound Camera buffers")
+        if len(data.view_ids) != 1:
+            self._fail(
+                "Phase 1 render() submits a single Color AOV; view_count>1 requires "
+                "an explicit per-view submit path (Phase 1b+). Refusing to clone env0."
+            )
+        pin = dict(data.pending_pin)
+        capture_id = self._submit_color(data.view_ids[0], pin)
+        pin["capture_id"] = int(capture_id)
+        data.pending_pin = _pin_values(pin)
+        data.pending_capture_id = int(capture_id)
+        self._pump_until_complete(data)
+
+    def _submit_color(self, view_id: int, pin: dict[str, Any]) -> int:
+        for name in ("submit", "submit_offscreen_readback"):
+            if not self._host_has(name):
+                continue
+            try:
+                return int(self._host_call(name, int(view_id), int(OFFSCREEN_AOV_COLOR), pin))
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"{name} failed: {type(exc).__name__}: {exc}")
+        self._fail("Native Host API 'submit' / 'submit_offscreen_readback' is missing")
+        raise AssertionError("unreachable")
+
+    def render_batch(self, render_data: Sequence[Any]) -> None:
+        # Serial submit+wait per camera. Do not claim the batch is done early.
+        for data in render_data:
+            self.render(data)
+
+    def _context_is_failed(self, ctx: Any) -> bool:
+        flag = getattr(ctx, "is_failed", False)
+        if callable(flag):
+            return bool(flag())
+        return bool(flag)
+
+    def _pump_until_complete(self, data: O3DERenderData) -> None:
+        capture_id = int(data.pending_capture_id or 0)
+        timeout = int(self.cfg.readback_timeout_ticks)
+        ctx = self._ensure_context()
+        tick = getattr(ctx, "tick", None)
+        if not callable(tick):
+            self._fail("context.tick() is required to wait for offscreen readback; refusing to call sim.step()")
+        # Waiting loop pumps only NativeHost.Tick. sim.step() is forbidden here.
+        ticks = 0
+        info = None
+        while ticks < timeout:
+            try:
+                tick()
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"NativeHost.Tick failed while waiting for readback: {type(exc).__name__}: {exc}")
+            ticks += 1
+            if self._context_is_failed(ctx):
+                self._fail("Native Context entered FAILED while waiting for offscreen readback")
+            info = self._poll_capture(capture_id)
+            if info is not None:
+                break
+        if info is None:
+            frame_id = data.pending_pin.get("frame_id") if data.pending_pin else None
+            self._fail(
+                f"offscreen readback timed out after {timeout} ticks "
+                f"(capture_id={capture_id}, frame_id={frame_id})"
+            )
+        self._accept_completed(data, capture_id, info)
+
+    def _poll_capture(self, capture_id: int) -> dict[str, Any] | None:
+        for name in ("poll", "poll_offscreen_readback"):
+            if not self._host_has(name):
+                continue
+            try:
+                return self._host_call(name, int(capture_id))
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"{name} failed: {type(exc).__name__}: {exc}")
+        self._fail("Native Host API 'poll' / 'poll_offscreen_readback' is missing")
+        raise AssertionError("unreachable")
+
+    def _accept_completed(self, data: O3DERenderData, capture_id: int, info: dict[str, Any]) -> None:
+        if not isinstance(info, dict):
+            self._fail(f"poll returned a non-dict readback descriptor: {type(info)!r}")
+        if capture_id in data.discarded_capture_ids or info.get("discarded"):
+            self._fail(
+                f"offscreen readback was discarded (capture_id={capture_id}, "
+                f"reason={info.get('discard_reason')}); refusing to publish a stale frame"
+            )
+        state = info.get("readback_state") or info.get("state")
+        if state not in (None, "Success", "success"):
+            self._fail(
+                f"offscreen readback did not succeed: state={state} "
+                f"reason={info.get('discard_reason') or info.get('error')}"
+            )
+        expected = dict(data.pending_pin or {})
+        returned_pin = dict(info.get("pin") or {})
+        if "capture_id" not in returned_pin and "capture_id" in info:
+            returned_pin["capture_id"] = info["capture_id"]
+        if not returned_pin:
+            self._fail("readback descriptor is missing a frame pin; fail-closed")
+        missing = [name for name in FRAME_PIN_FIELDS if name not in returned_pin]
+        if missing:
+            self._fail(
+                f"frame pin mismatch: readback pin missing {missing}: prepared {expected} vs {returned_pin}"
+            )
+        if not _pins_equal(expected, returned_pin):
+            self._fail(
+                f"frame pin mismatch: prepared {expected} vs readback {returned_pin}; fail-closed"
+            )
+        copied = self._copy_staging(capture_id, data)
+        self._verify_descriptor(data, copied)
+        data.completed_pin = dict(expected)
+
+    def _copy_staging(self, capture_id: int, data: O3DERenderData) -> dict[str, Any]:
+        copied = None
+        last_error: Exception | None = None
+        if self._host_has("copy"):
+            for args in ((int(capture_id), None), (int(capture_id),)):
+                try:
+                    copied = self._host_call("copy", *args)
+                    break
+                except TypeError as exc:
+                    last_error = exc
+                    continue
+                except O3DERendererError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._fail(f"copy failed: {type(exc).__name__}: {exc}")
+        if copied is None and self._host_has("copy_offscreen_readback"):
+            try:
+                copied = self._host_call("copy_offscreen_readback", int(capture_id))
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"copy_offscreen_readback failed: {type(exc).__name__}: {exc}")
+        # O3DENativeContext.copy() returns independent bytes, not a descriptor dict.
+        if isinstance(copied, memoryview):
+            copied = copied.tobytes()
+        if isinstance(copied, (bytes, bytearray)):
+            meta: dict[str, Any] = {"data": bytes(copied)}
+            last_poll = getattr(self._ensure_context(), "_last_poll", None)
+            if isinstance(last_poll, dict):
+                for key, value in last_poll.items():
+                    if key != "data" and key not in meta:
+                        meta[key] = value
+            copied = meta
+        if not isinstance(copied, dict) or "data" not in copied:
+            self._fail(
+                "copy_offscreen_readback did not return an independent CPU bytes buffer"
+                + (f" ({type(last_error).__name__}: {last_error})" if last_error else "")
+            )
+        raw = copied["data"]
+        if isinstance(raw, memoryview):
+            raw = raw.tobytes()
+        if not isinstance(raw, (bytes, bytearray)):
+            raw = bytes(raw)
+        width = int(copied.get("width") or data.width)
+        height = int(copied.get("height") or data.height)
+        channels = int(copied.get("channels") or 4)
+        expected_bytes = width * height * channels
+        if len(raw) < expected_bytes:
+            self._fail(
+                f"CPU staging is smaller than declared descriptor: {len(raw)} < {expected_bytes} "
+                f"({width}x{height}x{channels})"
+            )
+        staging = np.frombuffer(raw, dtype=np.uint8, count=expected_bytes).reshape(height, width, channels).copy()
+        rgba = np.ascontiguousarray(staging)
+        if rgba.shape[2] < 3:
+            self._fail(f"Color AOV must have at least 3 channels, got {rgba.shape}")
+        if rgba.shape[2] == 3:
+            rgba4 = np.empty((height, width, 4), dtype=np.uint8)
+            rgba4[..., :3] = rgba
+            rgba4[..., 3] = 255  # Phase 1 default alpha (appendix A.3).
+            rgba = rgba4
+        elif rgba.shape[2] > 4:
+            rgba = np.ascontiguousarray(rgba[..., :4])
+        batched = np.ascontiguousarray(rgba[None, ...])  # (1, H, W, 4)
+        data.staging_by_kind.clear()
+        if "rgba" in data.kinds:
+            data.staging_by_kind["rgba"] = batched.copy()
+        if "rgb" in data.kinds:
+            data.staging_by_kind["rgb"] = np.ascontiguousarray(batched[..., :3].copy())
+        copied = dict(copied)
+        copied["_cpu_rgba"] = batched
+        return copied
+
+    def _verify_descriptor(self, data: O3DERenderData, copied: dict[str, Any]) -> None:
+        width = int(copied.get("width") or 0)
+        height = int(copied.get("height") or 0)
+        if width and height and (width != data.width or height != data.height):
+            self._fail(
+                f"readback descriptor size {width}x{height} does not match offscreen view "
+                f"{data.width}x{data.height}"
+            )
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        lowered = format_name.lower()
+        if lowered and any(token in lowered for token in ("r32", "depth", "float")):
+            self._fail(f"unexpected color readback format {format_name!r}; fail-closed")
+
+    def read_output(self, render_data: Any, camera_data: CameraData) -> None:
+        self._require_live()
+        if threading.get_ident() != self._main_thread_id:
+            # Refuse the write, but leave a completed capture available for the main thread.
+            self._fail(
+                "read_output must run on the main / Tick thread; "
+                "the callback thread must not write Camera tensors",
+                sticky=False,
+            )
+        data = self._typed(render_data)
+        if data.completed_pin is None or not data.staging_by_kind:
+            # Not a sticky host failure: a later prepare_capture / render may still proceed
+            # (needed after reset discards a pending capture).
+            self._fail(
+                "read_output has no completed synchronous capture for this pin; "
+                "O3DERenderer will not return a previous frame or a zero-filled image",
+                sticky=False,
+            )
+        expected = dict(data.completed_pin)
+        if data.pending_pin is not None and not _pins_equal(expected, data.pending_pin):
+            self._fail(f"pending/completed pin diverged: {data.pending_pin} vs {expected}")
+        if data.output_data is None:
+            self._fail("read_output requires set_outputs() to have bound Camera buffers")
+        self._copy_staging_to_device(data)
+        self._bind_capture_info(data, camera_data, expected)
+        data.pending_pin = None
+        data.pending_capture_id = None
+        data.staging_by_kind.clear()
+        data.completed_pin = None
+
+    def _copy_staging_to_device(self, data: O3DERenderData) -> None:
+        """Explicit CPU staging -> camera buffer copy onto ``spec.device``. Never zero-copy."""
+        import torch
+
+        device = str(getattr(data.spec, "device", "cpu"))
+        for kind, cpu in data.staging_by_kind.items():
+            dest = data.output_data[kind]
+            cpu_tensor = torch.from_numpy(np.ascontiguousarray(cpu).copy())
+            torch_dest = dest.torch if hasattr(dest, "torch") else dest
+            if tuple(torch_dest.shape) != tuple(cpu_tensor.shape):
+                self._fail(
+                    f"output buffer shape {tuple(torch_dest.shape)} does not match "
+                    f"CPU staging {tuple(cpu_tensor.shape)} for kind {kind!r}"
+                )
+            torch_dest.copy_(cpu_tensor.to(device=torch_dest.device, dtype=torch_dest.dtype))
+            logger.debug(
+                "O3DERenderer copied kind=%s from CPU staging to spec.device=%s shape=%s "
+                "(cpu_readback; not zero-copy)",
+                kind,
+                device,
+                tuple(cpu_tensor.shape),
+            )
+
+    # ------------------------------------------------------------------
+    # Reset / cleanup / close
+    # ------------------------------------------------------------------
+    def reset(self, render_data: Any, env_ids: Sequence[int] | None = None) -> None:
+        # Allowed so a caller can drop stale callbacks. This does not clear a
+        # sticky host/renderer failure and never republishes an old frame.
+        if not isinstance(render_data, O3DERenderData):
+            raise O3DERendererError(f"render_data is not owned by O3DERenderer: {type(render_data)!r}")
+        data = render_data
+        self._reset_epoch += 1
+        if data.pending_capture_id is not None:
+            data.discarded_capture_ids.add(int(data.pending_capture_id))
+            logger.info(
+                "O3DERenderer.reset: discarding pending capture_id=%s at reset_epoch=%s",
+                data.pending_capture_id,
+                self._reset_epoch,
+            )
+        data.pending_pin = None
+        data.pending_capture_id = None
+        data.completed_pin = None
+        data.staging_by_kind.clear()
+        data.provisional_frame_id = None
+        self._provisional_frame_id = None
+
+    def cleanup(self, render_data: Any) -> None:
+        if render_data is None or not isinstance(render_data, O3DERenderData):
+            return
+        data = render_data
+        if data.cleaned:
+            return
+        ctx = self._context
+        if ctx is not None:
+            destroy = getattr(ctx, "destroy_offscreen_view", None)
+            if callable(destroy):
+                for view_id in data.view_ids:
+                    try:
+                        destroy(int(view_id))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("destroy_offscreen_view(%s) failed during cleanup: %s", view_id, exc)
+        data.pending_pin = None
+        data.pending_capture_id = None
+        data.completed_pin = None
+        data.staging_by_kind.clear()
+        data.output_data = None
+        data.cleaned = True
+        self._render_data_objects = [item for item in self._render_data_objects if item is not data]
+
+    def close(self) -> None:
+        """Idempotent close. Releases a lease we acquired; never starts a new Host."""
+        if self._closed:
+            return
+        for item in list(self._render_data_objects):
+            self.cleanup(item)
+        if self._owns_lease:
+            lease = self._lease
+            try:
+                if lease is not None and hasattr(lease, "release"):
+                    lease.release()
+                elif lease is not None and hasattr(lease, "close"):
+                    lease.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("O3DERenderer lease release failed: %s", exc)
+            self._owns_lease = False
+            self._lease = None
+        self._closed = True
