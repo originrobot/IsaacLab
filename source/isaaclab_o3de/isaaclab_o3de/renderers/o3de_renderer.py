@@ -414,6 +414,11 @@ class O3DERenderer(BaseRenderer):
         self._pending_deforming_geometry: list[Any] | None = None
         self._main_thread_id = threading.get_ident()
         self._request_frame_capture_calls = 0
+        # Test-only fail-injection hooks (R12). Production leaves these None so
+        # the Host default Color slot / pass hierarchy is used. Never used to
+        # silently fall back to a black or stale frame.
+        self._inject_slot_name: str | None = None
+        self._inject_pass_hierarchy: list[str] | None = None
         self._provisional_frame_id: int | None = None
         self._stage: Any = None
         self._prepared_num_envs: int | None = None
@@ -649,6 +654,8 @@ class O3DERenderer(BaseRenderer):
         self._wait_mapped_scene_ready(int(generation))
         self._scene_binding = binding
         self._mapping_proof = proof
+        if hasattr(ctx, "register_mapped_scene_binding"):
+            ctx.register_mapped_scene_binding(binding, proof)
         logger.info(
             "O3DERenderer prepared mapped scene generation=%s objects=%s ticks=%s",
             generation,
@@ -1028,11 +1035,16 @@ class O3DERenderer(BaseRenderer):
         self._pump_until_complete(data)
 
     def _submit_color(self, view_id: int, pin: dict[str, Any]) -> int:
+        extra: dict[str, Any] = {}
+        if self._inject_slot_name is not None:
+            extra["slot_name"] = self._inject_slot_name
+        if self._inject_pass_hierarchy is not None:
+            extra["pass_hierarchy"] = list(self._inject_pass_hierarchy)
         for name in ("submit", "submit_offscreen_readback"):
             if not self._host_has(name):
                 continue
             try:
-                return int(self._host_call(name, int(view_id), int(OFFSCREEN_AOV_COLOR), pin))
+                return int(self._host_call(name, int(view_id), int(OFFSCREEN_AOV_COLOR), pin, **extra))
             except O3DERendererError:
                 raise
             except Exception as exc:  # noqa: BLE001

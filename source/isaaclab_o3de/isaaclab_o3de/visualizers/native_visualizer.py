@@ -47,6 +47,7 @@ class NativeO3DEVisualizer(BaseVisualizer):
         self.last_submit: dict | None = None
         self.last_tick: dict | None = None
         self.mapping_proof: list[dict] = []
+        self.reused_mapped_scene_binding = False
 
     def initialize(self, sim: SimulationContext, *, cameras: list) -> None:
         if self._is_initialized or self._is_closed:
@@ -61,28 +62,34 @@ class NativeO3DEVisualizer(BaseVisualizer):
         try:
             super().initialize(sim, cameras=cameras)
             backend = self.cfg.backend
-            objects = backend.native_objects
-            if backend.native_auto_mapping:
-                from isaaclab_o3de.native.asset_catalog import build_auto_objects
-                project=Path(backend.o3de_project_path or DEFAULT_PROJECT)
-                provider=sim.get_scene_data_provider()
-                objects,self.mapping_proof=build_auto_objects(provider,sim.stage,provider.num_envs,project,sim.get_clone_plan())
-            elif backend.native_mapping_path:
-                from .clone_source_visuals import build_objects
+            # If a renderer (or earlier holder) already loaded the mapped scene,
+            # reuse its binding. Do not call build_auto_objects() again: the
+            # Host may have locked Cache/pc product files (R12 PermissionError).
+            existing = O3DENativeContext.instance()
+            reusable = (
+                existing is not None
+                and not existing.is_failed()
+                and existing.is_open()
+                and existing.mapped_scene_binding is not None
+            )
+            self.reused_mapped_scene_binding = bool(reusable)
+            if not reusable:
+                objects = backend.native_objects
+                if backend.native_auto_mapping:
+                    from isaaclab_o3de.native.asset_catalog import build_auto_objects
+                    project=Path(backend.o3de_project_path or DEFAULT_PROJECT)
+                    provider=sim.get_scene_data_provider()
+                    objects,self.mapping_proof=build_auto_objects(provider,sim.stage,provider.num_envs,project,sim.get_clone_plan())
+                elif backend.native_mapping_path:
+                    from .clone_source_visuals import build_objects
 
-                project = Path(backend.o3de_project_path or DEFAULT_PROJECT)
-                mapping = json.loads(Path(backend.native_mapping_path).read_text(encoding="utf-8-sig"))
-                provider = sim.get_scene_data_provider()
-                objects, self.mapping_proof = build_objects(
-                    provider, sim.stage, mapping, provider.num_envs, project, plan=sim.get_clone_plan()
-                )
-            self._binding = NativeSceneBinding(sim.get_scene_data_provider(), objects)
-            visible = None if self._env_ids is None else set(self._env_ids)
-            self._visible_paths = []
-            for path in self._binding.paths:
-                env = re.search(r"/env_(\d+)(?:/|$)", path)
-                if visible is None or env is None or int(env[1]) in visible:
-                    self._visible_paths.append(path)
+                    project = Path(backend.o3de_project_path or DEFAULT_PROJECT)
+                    mapping = json.loads(Path(backend.native_mapping_path).read_text(encoding="utf-8-sig"))
+                    provider = sim.get_scene_data_provider()
+                    objects, self.mapping_proof = build_objects(
+                        provider, sim.stage, mapping, provider.num_envs, project, plan=sim.get_clone_plan()
+                    )
+                self._binding = NativeSceneBinding(sim.get_scene_data_provider(), objects)
             # Shared Context: attach if a Host already exists; never a second Create.
             self._lease = O3DENativeContext.acquire_lease(
                 engine_path=str(DEFAULT_ENGINE),
@@ -93,12 +100,26 @@ class NativeO3DEVisualizer(BaseVisualizer):
                 allow_create_host=True,
             )
             self._context = self._lease.context
+            if reusable:
+                shared = self._context.mapped_scene_binding
+                if shared is None:
+                    raise RuntimeError("shared Context lost its mapped scene binding during attach")
+                self._binding = shared
+                self.mapping_proof = list(self._context.mapped_scene_proof or [])
+            visible = None if self._env_ids is None else set(self._env_ids)
+            self._visible_paths = []
+            for path in self._binding.paths:
+                env = re.search(r"/env_(\d+)(?:/|$)", path)
+                if visible is None or env is None or int(env[1]) in visible:
+                    self._visible_paths.append(path)
             native = self._context.native_module()
             if backend.native_disable_remote_console:
                 console = json.loads(native.remote_console(True))
                 if console.get("after_enabled") is not False or console.get("after_started") is not False:
                     raise RuntimeError("owned native RemoteConsole did not disable")
             self.generation = self._context.load_mapped_scene(self._binding.scene_descriptor)
+            if self._context.mapped_scene_binding is None:
+                self._context.register_mapped_scene_binding(self._binding, self.mapping_proof)
             info = None
             for _ in range(300):
                 info = json.loads(native.get_mapped_scene())
@@ -135,19 +156,33 @@ class NativeO3DEVisualizer(BaseVisualizer):
         selected = self._visible_paths if paths is None else paths
         if any(path not in self._visible_paths for path in selected):
             raise ValueError("unknown or non-visible requested provider path")
-        frame = self._binding.snapshot(paths=selected)
-        frame_id = self._frame_id
-        # NativeSceneBinding.snapshot already returns C-contiguous id / pose buffers.
-        self.last_submit = self._context.update_transforms(
-            frame_id, frame.ids, frame.positions, frame.quaternions
-        )
-        self._frame_id += 1
-        ticked = self._context.tick_if_idle()
-        self.last_tick = self._context.native_module().last_tick_receipt()
-        self._close_requested = bool(self.last_tick["close_requested"])
-        if ticked:
-            if self.last_tick["last_applied_frame_id"] != frame_id or self.last_tick["applied_count"] != len(frame.ids):
-                raise RuntimeError("native tick did not apply the accepted provider frame")
+        # Coexistence (§3.5): the renderer is the unique tick_owner and owns the
+        # single pose submit + offscreen capture for this physics step. The
+        # viewport may only pump tick_if_idle() (a no-op while readback is
+        # pending; a display tick is allowed only after that readback). It must
+        # not submit a second pose batch or require last_applied_frame_id to
+        # match a visualizer-local frame_id.
+        renderer_owns_tick = self._context.tick_owner is ContextHolderKind.RENDERER
+        if not renderer_owns_tick:
+            frame = self._binding.snapshot(paths=selected)
+            frame_id = self._frame_id
+            # NativeSceneBinding.snapshot already returns C-contiguous id / pose buffers.
+            self.last_submit = self._context.update_transforms(
+                frame_id, frame.ids, frame.positions, frame.quaternions
+            )
+            self._frame_id += 1
+            ticked = self._context.tick_if_idle()
+            self.last_tick = self._context.native_module().last_tick_receipt()
+            self._close_requested = bool(self.last_tick["close_requested"])
+            if ticked:
+                if self.last_tick["last_applied_frame_id"] != frame_id or self.last_tick["applied_count"] != len(frame.ids):
+                    raise RuntimeError("native tick did not apply the accepted provider frame")
+        else:
+            ticked = self._context.tick_if_idle()
+            native = self._context.native_module()
+            self.last_tick = native.last_tick_receipt() if hasattr(native, "last_tick_receipt") else {"ticked": ticked}
+            if self.last_tick and "close_requested" in self.last_tick:
+                self._close_requested = bool(self.last_tick["close_requested"])
         self._sim_time += dt
 
     def is_running(self) -> bool:

@@ -151,6 +151,8 @@ class O3DENativeContext:
         self._scene_generation: Optional[int] = None
         self._scene_descriptor_hash: Optional[str] = None
         self._scene_descriptor_kind: Optional[str] = None
+        self._mapped_scene_binding: Any = None
+        self._mapped_scene_proof: Any = None
         self._native_load_count = 0
         self._native_create_count = 0
         self._n02_gap_open = True
@@ -399,6 +401,40 @@ class O3DENativeContext:
         return self._scene_descriptor_hash
 
     @property
+    def mapped_scene_binding(self) -> Any:
+        """Shared mapped-scene binding registered by the holder that loaded it."""
+        return self._mapped_scene_binding
+
+    @property
+    def mapped_scene_proof(self) -> Any:
+        return self._mapped_scene_proof
+
+    def register_mapped_scene_binding(self, binding: Any, proof: Any = None) -> None:
+        """Publish the loaded mapped-scene binding for later holders to reuse.
+
+        The first holder (renderer or visualizer) registers after a successful
+        ``load_mapped_scene``. A later holder must reuse this object instead of
+        re-running ``build_auto_objects()``, which would re-open Host-locked
+        ``Cache/pc`` product files. A different descriptor is fail-closed.
+        """
+        self._require_live()
+        if binding is None:
+            self._fail("register_mapped_scene_binding requires a binding")
+        existing = self._mapped_scene_binding
+        if existing is not None and existing is not binding:
+            old_desc = getattr(existing, "scene_descriptor", None)
+            new_desc = getattr(binding, "scene_descriptor", None)
+            if old_desc != new_desc:
+                self._fail(
+                    "refusing to replace a bound mapped scene binding "
+                    "(descriptor mismatch; fail-closed)"
+                )
+            return
+        self._mapped_scene_binding = binding
+        if proof is not None:
+            self._mapped_scene_proof = proof
+
+    @property
     def native_load_count(self) -> int:
         return self._native_load_count
 
@@ -560,6 +596,8 @@ class O3DENativeContext:
                 pass
         self._expected_capture_id = None
         self._expected_frame_id = None
+        self._mapped_scene_binding = None
+        self._mapped_scene_proof = None
         self._last_poll = None
         self._last_copy = None
         self._step_guard_active = False
