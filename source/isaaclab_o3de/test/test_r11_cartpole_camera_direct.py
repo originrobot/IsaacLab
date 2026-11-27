@@ -477,9 +477,11 @@ def run_real_host_official_env(evidence: Path, log_path: Path) -> dict:
                 raise RuntimeError(f"camera renderer is {type(renderer)}, not O3DERenderer")
             result["used_newton_renderer"] = type(camera.cfg.renderer_cfg).__name__ == "NewtonWarpRendererCfg"
             result["supported_output_types"] = list(renderer.supported_output_types().keys())
-            if "depth" in result["supported_output_types"]:
-                result["delivered_depth"] = True
-                raise RuntimeError("Phase 1 must not claim depth")
+            # R13 delivers depth as a supported kind. This rgb-only official case
+            # must still not write a depth buffer onto camera.data.
+            result["delivered_depth"] = "depth" in camera.data.output or "depth" in (camera.data.info or {})
+            if result["delivered_depth"]:
+                raise RuntimeError("rgb official path wrote a depth buffer")
 
             original_step = unwrapped.sim.step
             tick_wait_step_calls = {"count": 0}

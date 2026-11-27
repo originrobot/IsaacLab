@@ -86,9 +86,19 @@ def test_resolve_presets_albedo_with_o3de_fails_closed_and_keeps_albedo():
     assert camera.data_types == ["albedo"]
 
 
+def test_resolve_presets_depth_with_o3de_validates_and_keeps_depth():
+    cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", "depth"})
+    camera = _tiled_camera(cfg)
+    assert isinstance(camera.renderer_cfg, O3DERendererCfg)
+    assert camera.data_types == ["depth"]
+    assert cfg.observation_space == [1, 96, 96]
+    assert cfg.write_image_to_file is False
+    validate(cfg)
+
+
 @pytest.mark.parametrize(
     "unsupported_preset",
-    ["depth", "semantic_segmentation", "simple_shading_full_mdl"],
+    ["semantic_segmentation", "simple_shading_full_mdl"],
 )
 def test_resolve_presets_unsupported_kind_with_o3de_fails_closed(unsupported_preset):
     cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", unsupported_preset})

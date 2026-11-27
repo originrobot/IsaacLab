@@ -62,15 +62,24 @@ def test_default_cfg_fields_and_supported_output_types():
     assert cfg.cloning_contexts == ()
     assert "o3de_renderer:O3DERenderer" in str(cfg.class_type)
     supported = cfg.supported_output_types()
-    assert set(supported) == {RenderBufferKind.RGB, RenderBufferKind.RGBA}
+    assert set(supported) == {
+        RenderBufferKind.RGB,
+        RenderBufferKind.RGBA,
+        RenderBufferKind.DEPTH,
+        RenderBufferKind.DISTANCE_TO_IMAGE_PLANE,
+    }
     assert supported[RenderBufferKind.RGB] == (3, wp.uint8) or (
         supported[RenderBufferKind.RGB].channels == 3 and supported[RenderBufferKind.RGB].dtype is wp.uint8
     )
     assert supported[RenderBufferKind.RGBA].channels == 4
     assert supported[RenderBufferKind.RGBA].dtype is wp.uint8
-    assert RenderBufferKind.DEPTH not in supported
+    assert supported[RenderBufferKind.DEPTH].channels == 1
+    assert supported[RenderBufferKind.DEPTH].dtype is wp.float32
+    assert supported[RenderBufferKind.DISTANCE_TO_IMAGE_PLANE].channels == 1
+    assert supported[RenderBufferKind.DISTANCE_TO_IMAGE_PLANE].dtype is wp.float32
     assert RenderBufferKind.ALBEDO not in supported
     assert RenderBufferKind.DISTANCE_TO_CAMERA not in supported
+    assert RenderBufferKind.NORMALS not in supported
 
 
 def test_cartpole_rgb_camera_validate_config_passes():
@@ -80,11 +89,25 @@ def test_cartpole_rgb_camera_validate_config_passes():
 
 
 @pytest.mark.parametrize(
+    "data_types",
+    [
+        ["depth"],
+        ["distance_to_image_plane"],
+        ["rgb", "depth"],
+        ["depth", "distance_to_image_plane"],
+    ],
+)
+def test_depth_aliases_validate_config_passes(data_types):
+    camera = _camera_cfg(data_types=list(data_types))
+    camera.validate_config()
+    validate(camera)
+    assert camera.data_types == list(data_types)
+
+
+@pytest.mark.parametrize(
     ("data_types", "unsupported"),
     [
         (["albedo"], ["albedo"]),
-        (["depth"], ["depth"]),
-        (["rgb", "depth"], ["depth"]),
         (["semantic_segmentation"], ["semantic_segmentation"]),
         (["simple_shading_full_mdl"], ["simple_shading_full_mdl"]),
         (["distance_to_camera"], ["distance_to_camera"]),

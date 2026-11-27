@@ -244,9 +244,18 @@ class _DiskWatch:
 # ---------------------------------------------------------------------------
 # Kitless: unsupported kinds (construction-time fail-closed)
 # ---------------------------------------------------------------------------
+def test_official_preset_parse_depth_is_now_supported() -> None:
+    # Phase 1 temporarily rejected presets=depth; R13 delivers it.
+    cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", "depth"})
+    camera = _tiled_camera(cfg)
+    assert isinstance(camera.renderer_cfg, O3DERendererCfg)
+    assert list(camera.data_types) == ["depth"]
+    validate(cfg)
+
+
 @pytest.mark.parametrize(
     "preset",
-    ["albedo", "depth", "semantic_segmentation"],
+    ["albedo", "semantic_segmentation"],
 )
 def test_official_preset_parse_unsupported_kind_is_fail_closed(preset: str) -> None:
     cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", preset})
@@ -270,7 +279,7 @@ def test_presets_albedo_cli_resolution_keeps_albedo_and_fails() -> None:
         validate(env_cfg)
 
 
-@pytest.mark.parametrize("kind", ["albedo", "depth", "normals", "distance_to_camera"])
+@pytest.mark.parametrize("kind", ["albedo", "normals", "distance_to_camera"])
 def test_renderer_and_set_outputs_reject_unsupported_kinds(kind: str) -> None:
     camera = _camera_cfg(data_types=[kind])
     assert list(camera.data_types) == [kind]

@@ -93,6 +93,10 @@ def _proxy(array: wp.array) -> ProxyArray:
 
 
 def _outputs(kind: str, num_envs: int, height: int, width: int, *, device: str = "cpu") -> dict[str, ProxyArray]:
+    if kind in {"depth", "distance_to_image_plane"}:
+        return {
+            kind: _proxy(wp.zeros((num_envs, height, width, 1), dtype=wp.float32, device=device)),
+        }
     channels = 4 if kind == "rgba" else 3
     return {
         kind: _proxy(wp.zeros((num_envs, height, width, channels), dtype=wp.uint8, device=device)),
@@ -350,27 +354,54 @@ class FakeNativeContext:
             record = self._pending.pop(capture_id)
             view = self.views.get(int(record["view_id"]), {"width": 96, "height": 96})
             width, height = int(view["width"]), int(view["height"])
-            rgba = np.zeros((height, width, 4), dtype=np.uint8)
-            rgba[..., 0] = 10
-            rgba[..., 1] = 20
-            rgba[..., 2] = 30
-            rgba[..., 3] = 255
-            rgba[0, 0, :3] = (1, 2, 3)
             pin = dict(record["pin"])
             if self.pin_override:
                 pin.update(self.pin_override)
-            self._completed[capture_id] = {
-                "capture_id": capture_id,
-                "pin": pin,
-                "width": width,
-                "height": height,
-                "channels": 4,
-                "bytes_per_row": width * 4,
-                "format": "R8G8B8A8_UNORM",
-                "readback_state": "Success",
-                "aov": record["aov"],
-                "data": rgba.tobytes(),
-            }
+            aov = int(record["aov"])
+            if aov == 2:
+                far = 20.0
+                if self.proj_calls:
+                    far = float(self.proj_calls[-1].get("far", far))
+                depth = np.full((height, width), far, dtype=np.float32)
+                y0, y1 = max(0, height // 3), min(height, (2 * height) // 3)
+                x0, x1 = max(0, width // 3), min(width, (2 * width) // 3)
+                if y1 > y0 and x1 > x0:
+                    depth[y0:y1, x0:x1] = np.float32(4.9)
+                payload = {
+                    "capture_id": capture_id,
+                    "pin": pin,
+                    "width": width,
+                    "height": height,
+                    "channels": 1,
+                    "bytes_per_row": width * 4,
+                    "byte_count": width * height * 4,
+                    "sample_count": 1,
+                    "format": "R32_FLOAT",
+                    "readback_state": "Success",
+                    "aov": aov,
+                    "slot_name": "DepthLinear",
+                    "data": depth.tobytes(),
+                }
+            else:
+                rgba = np.zeros((height, width, 4), dtype=np.uint8)
+                rgba[..., 0] = 10
+                rgba[..., 1] = 20
+                rgba[..., 2] = 30
+                rgba[..., 3] = 255
+                rgba[0, 0, :3] = (1, 2, 3)
+                payload = {
+                    "capture_id": capture_id,
+                    "pin": pin,
+                    "width": width,
+                    "height": height,
+                    "channels": 4,
+                    "bytes_per_row": width * 4,
+                    "format": "R8G8B8A8_UNORM",
+                    "readback_state": "Success",
+                    "aov": aov,
+                    "data": rgba.tobytes(),
+                }
+            self._completed[capture_id] = payload
 
     def tick(self) -> None:
         if self.fail_on_tick:
@@ -430,12 +461,10 @@ def _make_renderer(*, device: str = "cpu", data_types=None, sim=None, context=No
     renderer.prepare_stage(None, 1)
     spec = _spec(camera_cfg, device=device, num_envs=1)
     render_data = renderer.create_render_data(spec)
-    kind = data_types[0] if data_types else "rgb"
-    outputs = _outputs(kind, 1, render_data.height, render_data.width, device=device)
-    if data_types and set(data_types) == {"rgb", "rgba"}:
-        outputs = {}
-        outputs.update(_outputs("rgb", 1, render_data.height, render_data.width, device=device))
-        outputs.update(_outputs("rgba", 1, render_data.height, render_data.width, device=device))
+    kinds = list(data_types or ["rgb"])
+    outputs = {}
+    for kind in kinds:
+        outputs.update(_outputs(kind, 1, render_data.height, render_data.width, device=device))
     renderer.set_outputs(render_data, outputs)
     return renderer, render_data, outputs, sim, context, spec
 
@@ -471,8 +500,14 @@ def test_c1_all_abstract_methods_implemented_and_instantiable():
     renderer, render_data, outputs, sim, context, spec = _make_renderer()
     assert isinstance(renderer, O3DERenderer)
     supported = renderer.supported_output_types()
-    assert set(supported) == {RenderBufferKind.RGB, RenderBufferKind.RGBA}
-    assert RenderBufferKind.DEPTH not in supported
+    assert set(supported) == {
+        RenderBufferKind.RGB,
+        RenderBufferKind.RGBA,
+        RenderBufferKind.DEPTH,
+        RenderBufferKind.DISTANCE_TO_IMAGE_PLANE,
+    }
+    assert RenderBufferKind.DISTANCE_TO_CAMERA not in supported
+    assert RenderBufferKind.ALBEDO not in supported
     # HEAD BaseRenderer deleted prepare_cameras; this renderer must not revive it.
     assert "prepare_cameras" not in type(renderer).__dict__
     assert "prepare_cameras" not in type(renderer).__mro__[1].__dict__
@@ -487,24 +522,28 @@ def test_exported_from_renderers_package():
     assert "O3DERenderer" in pkg.__all__
 
 
-def test_unsupported_depth_is_fail_closed():
-    camera = _camera_cfg(data_types=["depth"])
+def test_unsupported_distance_to_camera_is_fail_closed():
+    # Phase 1 temporarily rejected depth; R13 delivers depth / distance_to_image_plane.
+    # appendix A.2 remains open: distance_to_camera stays construction-time fail-closed.
+    camera = _camera_cfg(data_types=["distance_to_camera"])
     renderer = O3DERenderer(O3DERendererCfg(), sim=FakeSimulation(), context=FakeNativeContext())
     renderer.prepare_stage(None, 1)
     with pytest.raises(O3DERendererError, match="unsupported types"):
         renderer.create_render_data(_spec(camera))
+    renderer.close()
 
 
-def test_set_outputs_rejects_depth_and_does_not_claim_id_to_labels():
+def test_set_outputs_rejects_distance_to_camera_and_does_not_claim_id_to_labels():
     renderer, render_data, outputs, sim, context, spec = _make_renderer()
-    depth = _proxy(wp.zeros((1, 96, 96, 1), dtype=wp.float32, device="cpu"))
+    radial = _proxy(wp.zeros((1, 96, 96, 1), dtype=wp.float32, device="cpu"))
     with pytest.raises(O3DERendererError, match="does not deliver"):
-        renderer.set_outputs(render_data, {"rgb": outputs["rgb"], "depth": depth})
+        renderer.set_outputs(render_data, {"rgb": outputs["rgb"], "distance_to_camera": radial})
     # A fresh renderer on the happy path must not fabricate segmentation metadata.
     renderer, render_data, outputs, sim, context, spec = _make_renderer()
     camera_data = _official_step(renderer, render_data)
     assert "idToLabels" not in camera_data.info.get("rgb", {})
     assert "idToLabels" not in camera_data.info
+    renderer.close()
 
 
 # ---------------------------------------------------------------------------

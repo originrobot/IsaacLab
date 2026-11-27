@@ -3,10 +3,11 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Configuration for the O3DE RTX-standard renderer (Phase 1: cfg + Hydra only).
+"""Configuration for the O3DE RTX-standard renderer (Phase 1 / 1b).
 
-This module does not implement :class:`O3DERenderer` and must not create or tick
-an O3DE NativeHost / Atom / Kit / Isaac Sim runtime.
+Phase 1 delivered ``rgb`` / ``rgba``. Phase 1b (R13) additionally declares
+``depth`` and ``distance_to_image_plane``. This module must remain importable
+without Kit / ``isaacsim``.
 """
 
 from __future__ import annotations
@@ -102,9 +103,10 @@ def assert_resolved_o3de_renderer_cfg(renderer_cfg: object) -> "O3DERendererCfg"
 class O3DERendererCfg(RendererCfg):
     """Renderer configuration for the in-process O3DE RTX-standard backend.
 
-    Phase 1 declares only ``rgb`` / ``rgba``. The implementation class is referenced
-    by module string for a later task; this configuration must remain importable
-    without that class, and without Kit / ``isaacsim``.
+    Declares the layouts actually delivered: ``rgb`` / ``rgba`` (Phase 1) plus
+    ``depth`` / ``distance_to_image_plane`` (Phase 1b / R13). ``distance_to_camera``
+    stays undeclared until appendix A.2 is closed. This configuration must remain
+    importable without Kit / ``isaacsim``.
     """
 
     class_type: type | str = "{DIR}.o3de_renderer:O3DERenderer"
@@ -187,15 +189,18 @@ class O3DERendererCfg(RendererCfg):
         self._validate_phase1_cfg_fields()
 
     def supported_output_types(self) -> dict[RenderBufferKind, RenderBufferSpec]:
-        """Return the layouts Phase 1 can actually deliver.
+        """Return the layouts this renderer can actually deliver.
 
-        Only ``rgb`` and ``rgba`` are declared so :meth:`CameraCfg.validate_config` rejects
-        any other requested kind at construction / validate time. Depth and other kinds
-        must not be listed until they are delivered.
+        Phase 1 delivered ``rgb`` / ``rgba``. Phase 1b adds ``depth`` and
+        ``distance_to_image_plane`` (same buffer, two aliases; 1ch float32).
+        ``distance_to_camera`` and undeclared AOVs must not appear here so
+        :meth:`CameraCfg.validate_config` rejects them at construction time.
         """
         return {
             RenderBufferKind.RGB: RenderBufferSpec(3, wp.uint8),
             RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
+            RenderBufferKind.DEPTH: RenderBufferSpec(1, wp.float32),
+            RenderBufferKind.DISTANCE_TO_IMAGE_PLANE: RenderBufferSpec(1, wp.float32),
         }
 
     def validate_camera_cfg(self, camera_cfg: object) -> None:
@@ -272,6 +277,11 @@ class O3DERendererCfg(RendererCfg):
         if not isinstance(self.readback_timeout_ticks, int) or self.readback_timeout_ticks <= 0:
             raise ValueError(
                 "O3DERendererCfg.readback_timeout_ticks must be a positive integer; refusing to start."
+            )
+        if self.depth_clipping_behavior not in ("none", "zero", "max"):
+            raise ValueError(
+                "O3DERendererCfg.depth_clipping_behavior must be one of "
+                f"'none', 'zero', 'max'; got {self.depth_clipping_behavior!r}."
             )
         if self.cloning_contexts:
             raise ValueError(

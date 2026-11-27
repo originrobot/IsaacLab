@@ -38,12 +38,20 @@ Phase 1 contract (do not weaken):
   and must not re-enter ``Tick``. The observation path never calls
   ``request_frame_capture``.
 * Fail-closed: pin mismatch, timeout, host failure, unsupported kinds
-  (including ``depth``), non-zero skew, missing custom-frustum support for
-  non-square pixels (A.8 wiring), unconsumed deforming geometry (A.15),
-  runtime calibration changes, and a second pending capture all raise.
-  Failures do not fill zeros or return a stale frame. ``reset`` increments
-  ``reset_epoch`` and drops late callbacks. ``idToLabels`` is never
-  fabricated.
+  (including ``distance_to_camera``, albedo, normals, and segmentation),
+  a depth readback that is not 1ch float32 ``R32_FLOAT`` or has an
+  unrecognizable / illegal sentinel (NaN, non-finite raw values, invalid
+  near/far or clipping behavior), non-zero skew, missing custom-frustum
+  support for non-square pixels (A.8 wiring), unconsumed deforming
+  geometry (A.15), runtime calibration changes, and a second pending
+  capture all raise. Failures do not fill zeros or return a stale frame.
+  ``reset`` increments ``reset_epoch`` and drops late callbacks.
+  ``idToLabels`` is never fabricated.
+* Phase 1b / R13 delivers ``depth`` and ``distance_to_image_plane`` as
+  the same buffer. O3DE ``DepthLinear`` is already metric image-plane
+  distance; miss pixels are ``z == far`` and map to ``+inf`` / ``0.0`` /
+  ``far`` according to ``depth_clipping_behavior`` (default ``"none"``,
+  RTX-aligned). The default is never silently changed to ``0.0``.
 
 Frame-id mapping (locked by ``test_r10_o3de_renderer.py``):
 
@@ -131,7 +139,13 @@ _INTRINSICS_EPS = 1.0e-5
 _APERTURE_OFFSET_EPS = 1.0e-4
 _PIXEL_ASPECT_REL_EPS = 1.0e-4
 _DEFAULT_CLIPPING = (0.1, 20.0)
-_PHASE1_KINDS = frozenset({"rgb", "rgba"})
+_DEPTH_MISS_EPS = 1.0e-3
+_COLOR_KINDS = frozenset({"rgb", "rgba"})
+_DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane"})
+_DELIVERED_KINDS = _COLOR_KINDS | _DEPTH_KINDS
+_SUPPORTED_KIND_NAMES: tuple[str, ...] = ("rgb", "rgba", "depth", "distance_to_image_plane")
+# Backward-compatible alias used by older tests / comments.
+_PHASE1_KINDS = _DELIVERED_KINDS
 
 
 class O3DERendererError(RuntimeError):
@@ -319,6 +333,130 @@ def empty_transform_buffers() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         np.empty((0, 3), dtype=np.float32),
         np.empty((0, 4), dtype=np.float32),
     )
+
+
+def needs_color_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
+    """Return True when any requested kind is a Color AOV alias."""
+    return any(name in _COLOR_KINDS for name in kinds)
+
+
+def needs_depth_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
+    """Return True when any requested kind is a depth / image-plane alias."""
+    return any(name in _DEPTH_KINDS for name in kinds)
+
+
+def unpack_depth_linear_r32(
+    raw: bytes,
+    width: int,
+    height: int,
+    *,
+    bytes_per_row: int | None = None,
+    byte_count: int | None = None,
+) -> np.ndarray:
+    """Unpack a tightly packed or row-pitched ``R32_FLOAT`` DepthLinear buffer.
+
+    Returns a C-contiguous ``(H, W)`` float32 array. Size / pitch mismatches
+    raise :class:`O3DERendererError` instead of padding with zeros.
+    """
+    if width <= 0 or height <= 0:
+        raise O3DERendererError(f"invalid DepthLinear size {width}x{height}; fail-closed")
+    payload = raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+    if isinstance(payload, memoryview):
+        payload = payload.tobytes()
+    total = int(byte_count) if byte_count else len(payload)
+    if total > len(payload):
+        raise O3DERendererError(
+            f"DepthLinear byte_count={total} exceeds copied buffer {len(payload)}; fail-closed"
+        )
+    tight_row = width * 4
+    if bytes_per_row is None or int(bytes_per_row) <= 0:
+        if height > 0 and total % height == 0:
+            bytes_per_row = int(total // height)
+        else:
+            bytes_per_row = tight_row
+    bytes_per_row = int(bytes_per_row)
+    if bytes_per_row < tight_row:
+        raise O3DERendererError(
+            f"DepthLinear bytes_per_row={bytes_per_row} is smaller than {tight_row}; fail-closed"
+        )
+    needed = bytes_per_row * height
+    if len(payload) < needed:
+        raise O3DERendererError(
+            f"DepthLinear staging is smaller than declared descriptor: "
+            f"{len(payload)} < {needed} ({width}x{height}, bytes_per_row={bytes_per_row})"
+        )
+    if bytes_per_row == tight_row:
+        return np.frombuffer(payload, dtype=np.float32, count=width * height).reshape(height, width).copy()
+    rows = [
+        np.frombuffer(payload, dtype=np.float32, offset=y * bytes_per_row, count=width).copy()
+        for y in range(height)
+    ]
+    return np.ascontiguousarray(np.stack(rows, axis=0))
+
+
+def apply_depth_clipping_behavior(
+    depth_linear: np.ndarray,
+    *,
+    near: float,
+    far: float,
+    behavior: str,
+    miss_eps: float = _DEPTH_MISS_EPS,
+) -> np.ndarray:
+    """Convert raw O3DE ``DepthLinear`` to Lab ``distance_to_image_plane``.
+
+    Frozen by R03 / design doc §4.3 / appendix A.1. Raw miss / sky / clear
+    pixels satisfy ``z == far`` (robust test: ``z >= far - eps`` with
+    ``eps ≈ 1e-3``). The default behavior is ``"none"`` (map miss to
+    ``+inf``), aligned with RTX. This function never silently defaults to
+    ``0.0``. Non-finite raw values, an illegal behavior, or an invalid
+    near/far range are fail-closed; the buffer is never filled with zeros.
+    """
+    if behavior not in ("none", "zero", "max"):
+        raise O3DERendererError(
+            "invalid depth_clipping_behavior="
+            f"{behavior!r}; expected one of 'none', 'zero', 'max'"
+        )
+    near_z = float(near)
+    far_z = float(far)
+    if not (near_z > 0.0 and far_z > near_z and math.isfinite(near_z) and math.isfinite(far_z)):
+        raise O3DERendererError(f"invalid clipping_range=({near_z}, {far_z}); fail-closed")
+    array = np.asarray(depth_linear)
+    if array.dtype != np.float32:
+        raise O3DERendererError(
+            f"DepthLinear dtype must be float32, got {array.dtype}; fail-closed"
+        )
+    if array.ndim == 3 and array.shape[-1] == 1:
+        array = array[..., 0]
+    if array.ndim != 2:
+        raise O3DERendererError(
+            f"DepthLinear must be a 1ch HxW float32 buffer, got shape {array.shape}; fail-closed"
+        )
+    if not np.isfinite(array).all():
+        nan_count = int(np.isnan(array).sum())
+        inf_count = int(np.isinf(array).sum())
+        raise O3DERendererError(
+            "raw DepthLinear contains an unrecognizable / illegal sentinel "
+            f"(NaN={nan_count}, non-finite inf={inf_count}); refusing to fill zeros"
+        )
+    out = np.array(array, dtype=np.float32, copy=True)
+    miss = out >= (far_z - float(miss_eps))
+    if behavior == "none":
+        out[miss] = np.float32(np.inf)
+    elif behavior == "zero":
+        out[miss] = np.float32(0.0)
+    else:
+        out[miss] = np.float32(far_z)
+    return out
+
+
+def _is_r32_float_format(format_name: str, *, channels: int | None = None, aov: int | None = None) -> bool:
+    """Return True when the descriptor is the R03-closed DepthLinear layout."""
+    lowered = str(format_name or "").lower().replace("-", "_")
+    if "r32_float" in lowered or lowered == "r32_float":
+        return True
+    if channels == 1 and aov == OFFSCREEN_AOV_DEPTH_LINEAR and "r32" in lowered:
+        return True
+    return False
 
 @dataclass
 class O3DERenderData:
@@ -550,10 +688,11 @@ class O3DERenderer(BaseRenderer):
     def _requested_kinds(self, spec: Any) -> tuple[str, ...]:
         cfg = getattr(spec, "cfg", None)
         data_types = list(getattr(cfg, "data_types", None) or ["rgb"])
-        unsupported = [name for name in data_types if name not in _PHASE1_KINDS]
+        unsupported = [name for name in data_types if name not in _DELIVERED_KINDS]
         if unsupported:
+            supported = list(_SUPPORTED_KIND_NAMES)
             self._fail(
-                "Renderer O3DERendererCfg only supports data types ['rgb', 'rgba'], "
+                f"Renderer O3DERendererCfg only supports data types {supported}, "
                 f"but the camera is configured with unsupported types: {unsupported}."
             )
         return tuple(data_types)
@@ -724,11 +863,12 @@ class O3DERenderer(BaseRenderer):
         data = self._typed(render_data)
         if not isinstance(output_data, dict) or not output_data:
             self._fail("set_outputs requires a non-empty output_data mapping")
-        unknown = [name for name in output_data if name not in _PHASE1_KINDS]
+        unknown = [name for name in output_data if name not in _DELIVERED_KINDS]
         if unknown:
             self._fail(
-                f"O3DERenderer does not deliver {unknown} in Phase 1; "
-                "depth and other kinds are not claimed."
+                f"O3DERenderer does not deliver {unknown}; "
+                "supported kinds are "
+                f"{list(_SUPPORTED_KIND_NAMES)}. distance_to_camera remains fail-closed."
             )
         for name in data.kinds:
             if name not in output_data:
@@ -1024,17 +1164,34 @@ class O3DERenderer(BaseRenderer):
             self._fail("render() requires set_outputs() to have bound Camera buffers")
         if len(data.view_ids) != 1:
             self._fail(
-                "Phase 1 render() submits a single Color AOV; view_count>1 requires "
-                "an explicit per-view submit path (Phase 1b+). Refusing to clone env0."
+                "Phase 1 / 1b render() submits one offscreen view at a time; "
+                "view_count>1 requires an explicit per-view submit path (R14+). "
+                "Refusing to clone env0."
             )
+        aovs: list[int] = []
+        if needs_color_aov(data.kinds):
+            aovs.append(OFFSCREEN_AOV_COLOR)
+        if needs_depth_aov(data.kinds):
+            aovs.append(OFFSCREEN_AOV_DEPTH_LINEAR)
+        if not aovs:
+            self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
         pin = dict(data.pending_pin)
-        capture_id = self._submit_color(data.view_ids[0], pin)
-        pin["capture_id"] = int(capture_id)
-        data.pending_pin = _pin_values(pin)
-        data.pending_capture_id = int(capture_id)
-        self._pump_until_complete(data)
+        # Sequential Color then DepthLinear on the same view. Only one capture
+        # is pending at a time; staging of earlier AOVs is accumulated.
+        for index, aov in enumerate(aovs):
+            if index > 0:
+                data.pending_capture_id = None
+            capture_id = self._submit_aov(data.view_ids[0], pin, aov)
+            pin["capture_id"] = int(capture_id)
+            data.pending_pin = _pin_values(pin)
+            data.pending_capture_id = int(capture_id)
+            self._pump_until_complete(data)
 
     def _submit_color(self, view_id: int, pin: dict[str, Any]) -> int:
+        """Submit the Color AOV. Kept as a named wrapper for R12 fail-injection hooks."""
+        return self._submit_aov(view_id, pin, OFFSCREEN_AOV_COLOR)
+
+    def _submit_aov(self, view_id: int, pin: dict[str, Any], aov: int) -> int:
         extra: dict[str, Any] = {}
         if self._inject_slot_name is not None:
             extra["slot_name"] = self._inject_slot_name
@@ -1044,7 +1201,7 @@ class O3DERenderer(BaseRenderer):
             if not self._host_has(name):
                 continue
             try:
-                return int(self._host_call(name, int(view_id), int(OFFSCREEN_AOV_COLOR), pin, **extra))
+                return int(self._host_call(name, int(view_id), int(aov), pin, **extra))
             except O3DERendererError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -1183,6 +1340,21 @@ class O3DERenderer(BaseRenderer):
             raw = raw.tobytes()
         if not isinstance(raw, (bytes, bytearray)):
             raw = bytes(raw)
+        copied = dict(copied)
+        copied["data"] = bytes(raw)
+        aov = int(copied.get("aov") or 0)
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        channels = copied.get("channels")
+        channels_i = int(channels) if channels is not None else None
+        is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
+            format_name, channels=channels_i, aov=aov
+        )
+        if is_depth or (needs_depth_aov(data.kinds) and not needs_color_aov(data.kinds) and aov != OFFSCREEN_AOV_COLOR):
+            return self._copy_staging_depth(data, copied)
+        return self._copy_staging_color(data, copied)
+
+    def _copy_staging_color(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
+        raw = copied["data"]
         width = int(copied.get("width") or data.width)
         height = int(copied.get("height") or data.height)
         channels = int(copied.get("channels") or 4)
@@ -1204,13 +1376,61 @@ class O3DERenderer(BaseRenderer):
         elif rgba.shape[2] > 4:
             rgba = np.ascontiguousarray(rgba[..., :4])
         batched = np.ascontiguousarray(rgba[None, ...])  # (1, H, W, 4)
-        data.staging_by_kind.clear()
         if "rgba" in data.kinds:
             data.staging_by_kind["rgba"] = batched.copy()
         if "rgb" in data.kinds:
             data.staging_by_kind["rgb"] = np.ascontiguousarray(batched[..., :3].copy())
         copied = dict(copied)
         copied["_cpu_rgba"] = batched
+        return copied
+
+    def _copy_staging_depth(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
+        raw = copied["data"]
+        width = int(copied.get("width") or data.width)
+        height = int(copied.get("height") or data.height)
+        channels = copied.get("channels")
+        channels_i = int(channels) if channels is not None else 1
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        aov = int(copied.get("aov") or OFFSCREEN_AOV_DEPTH_LINEAR)
+        if channels_i != 1:
+            self._fail(
+                f"DepthLinear must be 1ch float32, got channels={channels_i} "
+                f"format={format_name!r}; refusing to fill zeros"
+            )
+        if not _is_r32_float_format(format_name, channels=channels_i, aov=aov):
+            # An empty format name is unrecognizable: fail-closed rather than guess.
+            self._fail(
+                f"DepthLinear format must be R32_FLOAT (1ch float32, 4 bytes/pixel), "
+                f"got format={format_name!r} aov={aov} channels={channels_i}; fail-closed"
+            )
+        bytes_per_row = copied.get("bytes_per_row") or copied.get("bytesPerRow")
+        byte_count = copied.get("byte_count") or copied.get("byteCount") or len(raw)
+        try:
+            linear = unpack_depth_linear_r32(
+                raw,
+                width,
+                height,
+                bytes_per_row=int(bytes_per_row) if bytes_per_row else None,
+                byte_count=int(byte_count) if byte_count else None,
+            )
+        except O3DERendererError as exc:
+            self._fail(str(exc))
+        near_z, far_z = data.clipping_range
+        try:
+            converted = apply_depth_clipping_behavior(
+                linear,
+                near=near_z,
+                far=far_z,
+                behavior=str(self.cfg.depth_clipping_behavior),
+            )
+        except O3DERendererError as exc:
+            self._fail(str(exc))
+        batched = np.ascontiguousarray(converted.reshape(1, height, width, 1))
+        for kind in data.kinds:
+            if kind in _DEPTH_KINDS:
+                data.staging_by_kind[kind] = batched.copy()
+        copied = dict(copied)
+        copied["_cpu_depth"] = batched
         return copied
 
     def _verify_descriptor(self, data: O3DERenderData, copied: dict[str, Any]) -> None:
@@ -1222,6 +1442,25 @@ class O3DERenderer(BaseRenderer):
                 f"{data.width}x{data.height}"
             )
         format_name = str(copied.get("format") or copied.get("format_name") or "")
+        aov = int(copied.get("aov") or 0)
+        channels = copied.get("channels")
+        channels_i = int(channels) if channels is not None else None
+        is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
+            format_name, channels=channels_i, aov=aov
+        ) or "_cpu_depth" in copied
+        if is_depth:
+            if not _is_r32_float_format(format_name, channels=channels_i, aov=aov) and not format_name:
+                self._fail("DepthLinear readback descriptor is missing a format; fail-closed")
+            if format_name and not _is_r32_float_format(format_name, channels=channels_i, aov=aov):
+                self._fail(f"unexpected DepthLinear readback format {format_name!r}; fail-closed")
+            if channels_i not in (None, 1):
+                self._fail(f"DepthLinear channels must be 1, got {channels_i}; fail-closed")
+            sample_count = copied.get("sample_count") or copied.get("sampleCount")
+            if sample_count not in (None, 1, 1.0):
+                self._fail(
+                    f"DepthLinear sample_count must be 1 (resolved), got {sample_count}; fail-closed"
+                )
+            return
         lowered = format_name.lower()
         if lowered and any(token in lowered for token in ("r32", "depth", "float")):
             self._fail(f"unexpected color readback format {format_name!r}; fail-closed")
