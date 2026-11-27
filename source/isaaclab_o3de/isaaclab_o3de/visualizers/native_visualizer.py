@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING
 from isaaclab.visualizers.base_visualizer import BaseVisualizer
 from isaaclab.visualizers.visualizer_cfg import PerspectiveCameraCfg
 
-from isaaclab_o3de.native import DEFAULT_ENGINE, DEFAULT_PROJECT, PROFILE_BIN, load_native
+from isaaclab_o3de.native import DEFAULT_ENGINE, DEFAULT_PROJECT, PROFILE_BIN
 from isaaclab_o3de.native.provider import NativeSceneBinding
+from isaaclab_o3de.native_context import ContextHolderKind, NativeContextLease, O3DENativeContext
 
 if TYPE_CHECKING:
     from isaaclab.sim import SimulationContext
@@ -24,19 +25,21 @@ if TYPE_CHECKING:
 
 
 class NativeO3DEVisualizer(BaseVisualizer):
-    """One owned native context; no external GameLauncher, TCP, pose shm, or fallback.
+    """Viewport-only holder of the shared ``O3DENativeContext`` / Native Host.
 
     This N03 backend supports explicit rigid visual mappings and synchronous CPU poses only.
     It never initializes a solver or advances simulation, and camera observations are not supported.
+    It does not create a second Host, a training offscreen camera, TCP, or pose shm, and it never
+    fills ``Camera.data`` or uses ``request_frame_capture`` as a renderer stand-in.
     """
 
     def __init__(self, cfg: VisualizerCfg):
         super().__init__(cfg)
         if self.cfg.backend.mode != "native":
             raise ValueError("NativeO3DEVisualizer requires mode=native")
-        self._native = None
+        self._context: O3DENativeContext | None = None
+        self._lease: NativeContextLease | None = None
         self._binding: NativeSceneBinding | None = None
-        self._owns_host = False
         self._close_requested = False
         self._frame_id = 0
         self._visible_paths: list[str] = []
@@ -80,29 +83,32 @@ class NativeO3DEVisualizer(BaseVisualizer):
                 env = re.search(r"/env_(\d+)(?:/|$)", path)
                 if visible is None or env is None or int(env[1]) in visible:
                     self._visible_paths.append(path)
-            self._native = load_native()  # Missing/mismatched DLLs are hard errors, never transport fallback.
-            if self._native.is_open():
-                raise RuntimeError("a native context is already open and is not owned by this visualizer")
-            self._native.create(
+            # Shared Context: attach if a Host already exists; never a second Create.
+            self._lease = O3DENativeContext.acquire_lease(
                 engine_path=str(DEFAULT_ENGINE),
-                project_path=str(self.cfg.backend.o3de_project_path or DEFAULT_PROJECT),
+                project_path=str(backend.o3de_project_path or DEFAULT_PROJECT),
                 profile_bin_path=str(PROFILE_BIN),
-                log_path=self.cfg.backend.native_log_path,
+                log_path=backend.native_log_path,
+                holder=ContextHolderKind.VISUALIZER,
+                allow_create_host=True,
             )
-            self._owns_host = True
+            self._context = self._lease.context
+            native = self._context.native_module()
             if backend.native_disable_remote_console:
-                console = json.loads(self._native.remote_console(True))
+                console = json.loads(native.remote_console(True))
                 if console.get("after_enabled") is not False or console.get("after_started") is not False:
                     raise RuntimeError("owned native RemoteConsole did not disable")
-            self.generation = self._native.load_mapped_scene(self._binding.scene_descriptor)
+            self.generation = self._context.load_mapped_scene(self._binding.scene_descriptor)
+            info = None
             for _ in range(300):
-                info = json.loads(self._native.get_mapped_scene())
+                info = json.loads(native.get_mapped_scene())
                 if info["generation"] != self.generation:
                     raise RuntimeError("mapped scene generation changed during initialization")
                 if all(v["model_ready"] for o in info["objects"] for v in o["visuals"]):
                     self._is_initialized = True
                     return
-                self._native.tick()
+                # Viewport holder always pumps through tick_if_idle (renderer is unique tick_owner).
+                self._context.tick_if_idle()
             raise TimeoutError(f"native mapped model assets did not become ready within 300 ticks; last state: {info}")
         except Exception as exc:
             try:
@@ -116,39 +122,51 @@ class NativeO3DEVisualizer(BaseVisualizer):
         """Actual mapped owner/visual entity IDs and model readiness for the bound generation."""
         if not self.is_running():
             raise RuntimeError("native scene is not running")
-        return json.loads(self._native.get_mapped_scene())
+        assert self._context is not None
+        self._context.raise_if_failed()
+        return json.loads(self._context.native_module().get_mapped_scene())
 
     def step(self, dt: float, *, paths: list[str] | None = None) -> None:
         """Publish a frame and tick Atom; optional subset leaves other mapped entities unchanged."""
         if not self.is_running():
             raise RuntimeError("native visualizer is not initialized or is closed")
+        assert self._context is not None and self._binding is not None
+        self._context.raise_if_failed()
         selected = self._visible_paths if paths is None else paths
         if any(path not in self._visible_paths for path in selected):
             raise ValueError("unknown or non-visible requested provider path")
         frame = self._binding.snapshot(paths=selected)
         frame_id = self._frame_id
-        self.last_submit = self._native.update_transforms(
+        # NativeSceneBinding.snapshot already returns C-contiguous id / pose buffers.
+        self.last_submit = self._context.update_transforms(
             frame_id, frame.ids, frame.positions, frame.quaternions
         )
         self._frame_id += 1
-        self._native.tick()
-        self.last_tick = self._native.last_tick_receipt()
-        self._close_requested = self.last_tick["close_requested"]
-        if self.last_tick["last_applied_frame_id"] != frame_id or self.last_tick["applied_count"] != len(frame.ids):
-            raise RuntimeError("native tick did not apply the accepted provider frame")
+        ticked = self._context.tick_if_idle()
+        self.last_tick = self._context.native_module().last_tick_receipt()
+        self._close_requested = bool(self.last_tick["close_requested"])
+        if ticked:
+            if self.last_tick["last_applied_frame_id"] != frame_id or self.last_tick["applied_count"] != len(frame.ids):
+                raise RuntimeError("native tick did not apply the accepted provider frame")
         self._sim_time += dt
 
     def is_running(self) -> bool:
         return bool(
             self._is_initialized and not self._is_closed and not self._close_requested
-            and self._owns_host and self._native is not None and self._native.is_open()
+            and self._lease is not None and not self._lease.released
+            and self._context is not None and self._context.is_open()
+            and not self._context.is_failed()
         )
 
     def close(self) -> None:
+        """Idempotent holder close: drop this lease only. The last holder shuts the Host."""
         try:
-            if self._owns_host:
-                self._owns_host = False
-                self._native.close()
+            lease = self._lease
+            self._lease = None
+            self._context = None
+            if lease is not None:
+                # NativeContextLease.close() is idempotent and does not force-close a shared Host.
+                lease.close()
         finally:
             self._binding = None
             self._visible_paths = []
