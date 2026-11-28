@@ -48,7 +48,6 @@ _FORBIDDEN_KINDS = (
     "albedo",
     "normals",
     "motion_vectors",
-    "distance_to_camera",
     "simple_shading",
     "simple_shading_col",
     "simple_shading_dep",
@@ -276,7 +275,7 @@ def test_camera_cfg_accepts_rgb_hdr_and_rejects_unverified_kinds():
     camera = _camera_cfg(data_types=["rgb_hdr"])
     camera.validate_config()
     validate(camera)
-    for kind in ("albedo", "normals", "motion_vectors", "distance_to_camera"):
+    for kind in ("albedo", "normals", "motion_vectors"):
         denied = _camera_cfg(data_types=[kind])
         with pytest.raises(ValueError, match="only supports data types"):
             denied.validate_config()
@@ -324,7 +323,7 @@ def test_rgb_and_rgb_hdr_are_separate_submits_without_ldr_fallback():
     renderer.close()
 
 
-@pytest.mark.parametrize("kind", ["albedo", "normals", "motion_vectors", "distance_to_camera"])
+@pytest.mark.parametrize("kind", ["albedo", "normals", "motion_vectors"])
 def test_unverified_kinds_remain_fail_closed(kind: str):
     camera = _camera_cfg(data_types=[kind])
     renderer = O3DERenderer(O3DERendererCfg(), sim=FakeSimulation(), context=FakeHdrNativeContext())

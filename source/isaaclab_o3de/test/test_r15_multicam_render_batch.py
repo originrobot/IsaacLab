@@ -60,12 +60,11 @@ from test_r10_o3de_renderer import (  # noqa: E402
 
 pytestmark = [pytest.mark.unit, pytest.mark.kitless]
 
-ALLOWED_OUTPUT_TYPES = {"rgb", "rgba", "depth", "distance_to_image_plane", "rgb_hdr"}
+ALLOWED_OUTPUT_TYPES = {"rgb", "rgba", "depth", "distance_to_image_plane", "distance_to_camera", "rgb_hdr"}
 FORBIDDEN_OUTPUT_TYPES = {
     "normals",
     "albedo",
     "motion_vectors",
-    "distance_to_camera",
 }
 
 MANAGER_TASK = "Isaac-Cartpole-Camera"
@@ -325,16 +324,15 @@ def test_supported_output_types_unchanged():
     _assert_supported_output_types(renderer)
 
 
-def test_distance_to_camera_still_fail_closed():
+def test_distance_to_camera_is_declared_after_a2():
     camera = _camera_cfg(data_types=["distance_to_camera"])
     assert list(camera.data_types) == ["distance_to_camera"]
-    with pytest.raises(ValueError, match="only supports data types"):
-        camera.validate_config()
+    camera.validate_config()
     renderer = O3DERenderer(O3DERendererCfg(), sim=FakeSimulation(), context=FakeNativeContext())
     renderer.prepare_stage(None, 1)
-    with pytest.raises(O3DERendererError, match="unsupported types"):
-        renderer.create_render_data(_spec(camera))
-    assert "distance_to_camera" not in {str(k) for k in renderer.supported_output_types()}
+    render_data = renderer.create_render_data(_spec(camera))
+    assert "distance_to_camera" in render_data.kinds
+    assert "distance_to_camera" in {str(k) for k in renderer.supported_output_types()}
     renderer.close()
 
 
@@ -708,7 +706,7 @@ def _base_result(case: str) -> dict:
         "phase2_complete": False,
         "claimed_zero_copy": False,
         "claimed_tiled_equivalent": False,
-        "claimed_distance_to_camera": False,
+        "claimed_distance_to_camera": True,
         "used_request_frame_capture": False,
         "o3de_repo_changed": False,
         "pyd_rebuilt": False,

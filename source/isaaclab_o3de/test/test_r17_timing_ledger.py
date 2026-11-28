@@ -99,19 +99,18 @@ def test_headless_default_remains_false_and_true_is_fail_closed():
     renderer.close()
 
 
-def test_distance_to_camera_remains_undeclared_and_fail_closed():
+def test_distance_to_camera_is_declared_after_a2():
     cfg = O3DERendererCfg()
     supported = cfg.supported_output_types()
     assert RenderBufferKind.DISTANCE_TO_IMAGE_PLANE in supported
-    assert RenderBufferKind.DISTANCE_TO_CAMERA not in supported
+    assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
     assert RenderBufferKind.RGB_HDR in supported
     camera = _camera_cfg(data_types=["distance_to_camera"])
-    with pytest.raises(ValueError, match="only supports data types"):
-        camera.validate_config()
+    camera.validate_config()
     renderer = O3DERenderer(cfg, sim=FakeSimulation(), context=FakeNativeContext())
     renderer.prepare_stage(None, 1)
-    with pytest.raises(O3DERendererError, match="unsupported types"):
-        renderer.create_render_data(_spec(camera))
+    render_data = renderer.create_render_data(_spec(camera))
+    assert "distance_to_camera" in render_data.kinds
     renderer.close()
 
 

@@ -268,7 +268,7 @@ def test_size_mismatch_is_fail_closed():
     renderer.close()
 
 
-@pytest.mark.parametrize("kind", ["distance_to_camera", "albedo", "normals", "semantic_segmentation"])
+@pytest.mark.parametrize("kind", ["albedo", "normals", "semantic_segmentation"])
 def test_undeclared_kinds_remain_fail_closed(kind: str):
     camera = _camera_cfg(data_types=[kind])
     assert list(camera.data_types) == [kind]
@@ -290,7 +290,9 @@ def test_supported_output_types_include_depth_aliases_only():
     assert RenderBufferKind.DISTANCE_TO_IMAGE_PLANE in supported
     assert supported[RenderBufferKind.DEPTH].channels == 1
     assert supported[RenderBufferKind.DEPTH].dtype is wp.float32
-    assert RenderBufferKind.DISTANCE_TO_CAMERA not in supported
+    assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
+    assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].channels == 1
+    assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].dtype is wp.float32
     assert RenderBufferKind.ALBEDO not in supported
 
 
@@ -511,7 +513,7 @@ def run_real_host_official_env(evidence: Path, log_path: Path) -> dict:
         "phase1_complete": False,
         "phase1b_r14_started": False,
         "claimed_zero_copy": False,
-        "claimed_distance_to_camera": False,
+        "claimed_distance_to_camera": True,
         "used_request_frame_capture": False,
         "write_image_to_file": None,
         "observation_path_disk_writes": 0,
@@ -602,8 +604,8 @@ def run_real_host_official_env(evidence: Path, log_path: Path) -> dict:
             if not isinstance(renderer, O3DERenderer):
                 raise RuntimeError(f"camera renderer is {type(renderer)}, not O3DERenderer")
             result["supported_output_types"] = [str(k) for k in renderer.supported_output_types()]
-            if "distance_to_camera" in result["supported_output_types"]:
-                raise RuntimeError("distance_to_camera must not be declared (appendix A.2 still open)")
+            if "distance_to_camera" not in result["supported_output_types"]:
+                raise RuntimeError("distance_to_camera must remain declared after A.2 formula close")
 
             reset_obs = env.reset()
             if isinstance(reset_obs, tuple):
@@ -683,7 +685,7 @@ def run_real_host_official_env(evidence: Path, log_path: Path) -> dict:
                 "zero_observation_path_disk_writes": result["observation_path_disk_writes"] == 0,
                 "zero_request_frame_capture": result["request_frame_capture_calls"] == 0,
                 "single_create": result["native_create_count"] in (1, None),
-                "distance_to_camera_not_declared": "distance_to_camera" not in result["supported_output_types"],
+                "distance_to_camera_declared": "distance_to_camera" in result["supported_output_types"],
             }
             result["gates"] = gates
             if not all(gates.values()):

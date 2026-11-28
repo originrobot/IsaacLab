@@ -279,7 +279,7 @@ def test_presets_albedo_cli_resolution_keeps_albedo_and_fails() -> None:
         validate(env_cfg)
 
 
-@pytest.mark.parametrize("kind", ["albedo", "normals", "distance_to_camera"])
+@pytest.mark.parametrize("kind", ["albedo", "normals"])
 def test_renderer_and_set_outputs_reject_unsupported_kinds(kind: str) -> None:
     camera = _camera_cfg(data_types=[kind])
     assert list(camera.data_types) == [kind]

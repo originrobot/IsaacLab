@@ -67,6 +67,7 @@ def test_default_cfg_fields_and_supported_output_types():
         RenderBufferKind.RGBA,
         RenderBufferKind.DEPTH,
         RenderBufferKind.DISTANCE_TO_IMAGE_PLANE,
+        RenderBufferKind.DISTANCE_TO_CAMERA,
         RenderBufferKind.RGB_HDR,
     }
     assert supported[RenderBufferKind.RGB] == (3, wp.uint8) or (
@@ -81,7 +82,9 @@ def test_default_cfg_fields_and_supported_output_types():
     assert supported[RenderBufferKind.RGB_HDR].channels == 3
     assert supported[RenderBufferKind.RGB_HDR].dtype is wp.float32
     assert RenderBufferKind.ALBEDO not in supported
-    assert RenderBufferKind.DISTANCE_TO_CAMERA not in supported
+    assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
+    assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].channels == 1
+    assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].dtype is wp.float32
     assert RenderBufferKind.NORMALS not in supported
     assert RenderBufferKind.MOTION_VECTORS not in supported
 
@@ -114,7 +117,6 @@ def test_depth_aliases_validate_config_passes(data_types):
         (["albedo"], ["albedo"]),
         (["semantic_segmentation"], ["semantic_segmentation"]),
         (["simple_shading_full_mdl"], ["simple_shading_full_mdl"]),
-        (["distance_to_camera"], ["distance_to_camera"]),
         (["normals"], ["normals"]),
     ],
 )

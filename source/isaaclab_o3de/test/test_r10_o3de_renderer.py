@@ -505,9 +505,10 @@ def test_c1_all_abstract_methods_implemented_and_instantiable():
         RenderBufferKind.RGBA,
         RenderBufferKind.DEPTH,
         RenderBufferKind.DISTANCE_TO_IMAGE_PLANE,
+        RenderBufferKind.DISTANCE_TO_CAMERA,
         RenderBufferKind.RGB_HDR,
     }
-    assert RenderBufferKind.DISTANCE_TO_CAMERA not in supported
+    assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
     assert RenderBufferKind.ALBEDO not in supported
     assert RenderBufferKind.NORMALS not in supported
     assert RenderBufferKind.MOTION_VECTORS not in supported
@@ -525,22 +526,22 @@ def test_exported_from_renderers_package():
     assert "O3DERenderer" in pkg.__all__
 
 
-def test_unsupported_distance_to_camera_is_fail_closed():
-    # Phase 1 temporarily rejected depth; R13 delivers depth / distance_to_image_plane.
-    # appendix A.2 remains open: distance_to_camera stays construction-time fail-closed.
+def test_distance_to_camera_is_supported_after_a2_formula_close():
     camera = _camera_cfg(data_types=["distance_to_camera"])
+    camera.validate_config()
     renderer = O3DERenderer(O3DERendererCfg(), sim=FakeSimulation(), context=FakeNativeContext())
     renderer.prepare_stage(None, 1)
-    with pytest.raises(O3DERendererError, match="unsupported types"):
-        renderer.create_render_data(_spec(camera))
+    render_data = renderer.create_render_data(_spec(camera))
+    assert "distance_to_camera" in render_data.kinds
+    assert RenderBufferKind.DISTANCE_TO_CAMERA in renderer.supported_output_types()
     renderer.close()
 
 
-def test_set_outputs_rejects_distance_to_camera_and_does_not_claim_id_to_labels():
+def test_set_outputs_rejects_undeclared_kind_and_does_not_claim_id_to_labels():
     renderer, render_data, outputs, sim, context, spec = _make_renderer()
-    radial = _proxy(wp.zeros((1, 96, 96, 1), dtype=wp.float32, device="cpu"))
+    albedo = _proxy(wp.zeros((1, 96, 96, 4), dtype=wp.uint8, device="cpu"))
     with pytest.raises(O3DERendererError, match="does not deliver"):
-        renderer.set_outputs(render_data, {"rgb": outputs["rgb"], "distance_to_camera": radial})
+        renderer.set_outputs(render_data, {"rgb": outputs["rgb"], "albedo": albedo})
     # A fresh renderer on the happy path must not fabricate segmentation metadata.
     renderer, render_data, outputs, sim, context, spec = _make_renderer()
     camera_data = _official_step(renderer, render_data)

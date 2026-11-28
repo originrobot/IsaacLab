@@ -38,8 +38,7 @@ Phase 1 contract (do not weaken):
   and must not re-enter ``Tick``. The observation path never calls
   ``request_frame_capture``.
 * Fail-closed: pin mismatch, timeout, host failure, unsupported kinds
-  (including ``distance_to_camera``, albedo, normals, motion_vectors,
-  and segmentation),
+  (including albedo, normals, motion_vectors, and segmentation),
   a depth readback that is not 1ch float32 ``R32_FLOAT`` or has an
   unrecognizable / illegal sentinel (NaN, non-finite raw values, invalid
   near/far or clipping behavior), non-zero skew, missing custom-frustum
@@ -53,6 +52,11 @@ Phase 1 contract (do not weaken):
   distance; miss pixels are ``z == far`` and map to ``+inf`` / ``0.0`` /
   ``far`` according to ``depth_clipping_behavior`` (default ``"none"``,
   RTX-aligned). The default is never silently changed to ``0.0``.
+  Phase 2 follow-up delivers ``distance_to_camera`` from the same
+  ``DepthLinear`` attachment via the pinhole formula closed on Atom
+  (appendix A.2): ``d_camera = d_plane * sqrt(1 + x^2 + y^2)`` with
+  pixel-center ``(u+0.5, v+0.5)``, then official ``v > far -> +inf``
+  clamping. This is not claimed pixel-identical to Isaac RTX.
 * R14 / PTC-40 renders ``num_envs>1`` with a **single offscreen View**
   that is posed and read back once per environment (serial CPU
   readback). ``update_transforms`` still pushes every mapped rigid-body
@@ -187,7 +191,8 @@ _PIXEL_ASPECT_REL_EPS = 1.0e-4
 _DEFAULT_CLIPPING = (0.1, 20.0)
 _DEPTH_MISS_EPS = 1.0e-3
 _COLOR_KINDS = frozenset({"rgb", "rgba"})
-_DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane"})
+_DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
+_IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 _HDR_KINDS = frozenset({"rgb_hdr"})
 _DELIVERED_KINDS = _COLOR_KINDS | _DEPTH_KINDS | _HDR_KINDS
 _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
@@ -195,6 +200,7 @@ _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
     "rgba",
     "depth",
     "distance_to_image_plane",
+    "distance_to_camera",
     "rgb_hdr",
 )
 # Backward-compatible alias used by older tests / comments.
@@ -398,7 +404,7 @@ def needs_color_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
 
 
 def needs_depth_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
-    """Return True when any requested kind is a depth / image-plane alias."""
+    """Return True when any requested kind needs the DepthLinear AOV."""
     return any(name in _DEPTH_KINDS for name in kinds)
 
 
@@ -637,6 +643,111 @@ def apply_depth_clipping_behavior(
         out[miss] = np.float32(0.0)
     else:
         out[miss] = np.float32(far_z)
+    return out
+
+
+def distance_to_camera_ray_scale(
+    width: int,
+    height: int,
+    *,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+) -> np.ndarray:
+    """Return the per-pixel ``sqrt(1 + x^2 + y^2)`` scale for optical-center distance.
+
+    Pixel-center convention matches R03 ``_radial_theory`` and the values
+    passed to ``set_offscreen_camera_projection``: principal point
+    ``(cx, cy)`` is in pixel coordinates, and the center of integer pixel
+    ``(u, v)`` (column ``u``, row ``v``, origin at the top-left) is
+    ``(u + 0.5, v + 0.5)``::
+
+        x = (u + 0.5 - cx) / fx
+        y = (v + 0.5 - cy) / fy
+        scale = sqrt(1 + x^2 + y^2)
+
+    This helper does not declare ``distance_to_camera``; appendix A.2 stays
+    undeclared until a real Atom ``DepthLinear`` measurement closes the
+    formula. Invalid size or intrinsics are fail-closed.
+    """
+    if width <= 0 or height <= 0:
+        raise O3DERendererError(f"invalid distance_to_camera size {width}x{height}; fail-closed")
+    fx_f = float(fx)
+    fy_f = float(fy)
+    cx_f = float(cx)
+    cy_f = float(cy)
+    if not (
+        math.isfinite(fx_f)
+        and math.isfinite(fy_f)
+        and math.isfinite(cx_f)
+        and math.isfinite(cy_f)
+        and fx_f > 0.0
+        and fy_f > 0.0
+    ):
+        raise O3DERendererError(
+            f"invalid pinhole intrinsics fx={fx} fy={fy} cx={cx} cy={cy}; fail-closed"
+        )
+    u = np.arange(width, dtype=np.float32)
+    v = np.arange(height, dtype=np.float32)
+    x = (u[np.newaxis, :] + np.float32(0.5) - np.float32(cx_f)) / np.float32(fx_f)
+    y = (v[:, np.newaxis] + np.float32(0.5) - np.float32(cy_f)) / np.float32(fy_f)
+    return np.ascontiguousarray(np.sqrt(np.float32(1.0) + x * x + y * y, dtype=np.float32))
+
+
+def apply_distance_to_camera(
+    depth_linear: np.ndarray,
+    *,
+    near: float,
+    far: float,
+    behavior: str,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    miss_eps: float = _DEPTH_MISS_EPS,
+) -> np.ndarray:
+    """Convert raw O3DE ``DepthLinear`` to Lab ``distance_to_camera``.
+
+    ``DepthLinear`` is already metric image-plane distance (R03 / A.1). The
+    optical-center formula is the pinhole identity::
+
+        d_camera = d_plane * sqrt(1 + x^2 + y^2)
+
+    with the pixel-center convention of :func:`distance_to_camera_ray_scale`.
+    Miss / sky / clear pixels (``z >= far - eps``) are **not** hypot-scaled;
+    they follow the same ``depth_clipping_behavior`` mapping as
+    ``distance_to_image_plane``. Hit pixels whose Euclidean distance is
+    strictly greater than ``far`` are then clamped to ``+inf`` (official
+    Isaac RTX ``clamp_depth_to_inf_wp``). If ``behavior != "none"``, those
+    ``+inf`` values are replaced with ``0.0`` or ``far``.
+
+    This function is the candidate A.2 conversion. It must not be wired
+    into ``supported_output_types()`` until a real Host measurement closes
+    the formula. It never silently fills zeros on illegal input.
+    """
+    plane = apply_depth_clipping_behavior(
+        depth_linear,
+        near=near,
+        far=far,
+        behavior=behavior,
+        miss_eps=miss_eps,
+    )
+    raw = np.asarray(depth_linear)
+    if raw.ndim == 3 and raw.shape[-1] == 1:
+        raw = raw[..., 0]
+    height, width = int(plane.shape[0]), int(plane.shape[1])
+    scale = distance_to_camera_ray_scale(width, height, fx=fx, fy=fy, cx=cx, cy=cy)
+    far_z = float(far)
+    miss = raw >= (far_z - float(miss_eps))
+    out = np.array(plane, dtype=np.float32, copy=True)
+    hit = np.logical_not(miss)
+    out[hit] = out[hit] * scale[hit]
+    overflow = hit & np.isfinite(out) & (out > np.float32(far_z))
+    out[overflow] = np.float32(np.inf)
+    if behavior != "none":
+        replacement = np.float32(0.0) if behavior == "zero" else np.float32(far_z)
+        out[np.isinf(out)] = replacement
     return out
 
 
@@ -1323,7 +1434,7 @@ class O3DERenderer(BaseRenderer):
             self._fail(
                 f"O3DERenderer does not deliver {unknown}; "
                 "supported kinds are "
-                f"{list(_SUPPORTED_KIND_NAMES)}. distance_to_camera remains fail-closed."
+                f"{list(_SUPPORTED_KIND_NAMES)}."
             )
         for name in data.kinds:
             if name not in output_data:
@@ -2233,8 +2344,37 @@ class O3DERenderer(BaseRenderer):
             self._fail(str(exc))
         plane = np.ascontiguousarray(converted.reshape(height, width, 1))
         for kind in data.kinds:
-            if kind in _DEPTH_KINDS:
+            if kind in _IMAGE_PLANE_KINDS:
                 self._write_env_staging_slice(data, kind, plane)
+        if "distance_to_camera" in data.kinds:
+            env_idx = int(data.staging_env_idx)
+            frozen = None
+            if data.frozen_intrinsics is not None and 0 <= env_idx < len(data.frozen_intrinsics):
+                frozen = data.frozen_intrinsics[env_idx]
+            if frozen is None:
+                self._fail(
+                    "distance_to_camera requires frozen pinhole intrinsics "
+                    f"for env_idx={env_idx}; refusing to guess fx/fy/cx/cy"
+                )
+            fx, fy, cx, cy = (float(value) for value in frozen)
+            try:
+                radial = apply_distance_to_camera(
+                    linear,
+                    near=near_z,
+                    far=far_z,
+                    behavior=str(self.cfg.depth_clipping_behavior),
+                    fx=fx,
+                    fy=fy,
+                    cx=cx,
+                    cy=cy,
+                )
+            except O3DERendererError as exc:
+                self._fail(str(exc))
+            self._write_env_staging_slice(
+                data,
+                "distance_to_camera",
+                np.ascontiguousarray(radial.reshape(height, width, 1)),
+            )
         copied = dict(copied)
         copied["_cpu_depth"] = plane
         return copied

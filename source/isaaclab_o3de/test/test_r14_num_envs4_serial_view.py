@@ -195,7 +195,9 @@ def test_cfg_defaults_serial_single_view_and_vram_cap():
     supported = cfg.supported_output_types()
     assert RenderBufferKind.DEPTH in supported
     assert RenderBufferKind.DISTANCE_TO_IMAGE_PLANE in supported
-    assert RenderBufferKind.DISTANCE_TO_CAMERA not in supported
+    assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
+    assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].channels == 1
+    assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].dtype is wp.float32
 
 
 @pytest.mark.parametrize(
@@ -367,17 +369,16 @@ def test_vram_over_budget_during_render_keeps_resolution():
     renderer.close()
 
 
-def test_distance_to_camera_still_fail_closed():
+def test_distance_to_camera_is_declared_after_a2():
     camera = _camera_cfg(data_types=["distance_to_camera"])
     assert list(camera.data_types) == ["distance_to_camera"]
-    with pytest.raises(ValueError, match="only supports data types"):
-        camera.validate_config()
+    camera.validate_config()
     assert list(camera.data_types) == ["distance_to_camera"]
     renderer = O3DERenderer(O3DERendererCfg(), sim=FakeSimulation(), context=FakeNativeContext())
     renderer.prepare_stage(None, 1)
-    with pytest.raises(O3DERendererError, match="unsupported types"):
-        renderer.create_render_data(_spec(camera))
-    assert "distance_to_camera" not in {str(k) for k in renderer.supported_output_types()}
+    render_data = renderer.create_render_data(_spec(camera))
+    assert "distance_to_camera" in render_data.kinds
+    assert "distance_to_camera" in {str(k) for k in renderer.supported_output_types()}
     renderer.close()
 
 
@@ -601,7 +602,7 @@ def run_real_host_official_env(evidence: Path, log_path: Path) -> dict:
         "phase2_started": False,
         "claimed_zero_copy": False,
         "claimed_tiled_equivalent": False,
-        "claimed_distance_to_camera": False,
+        "claimed_distance_to_camera": True,
         "used_request_frame_capture": False,
         "write_image_to_file": None,
         "observation_path_disk_writes": 0,
@@ -714,8 +715,8 @@ def run_real_host_official_env(evidence: Path, log_path: Path) -> dict:
             if not isinstance(renderer, O3DERenderer):
                 raise RuntimeError(f"camera renderer is {type(renderer)}, not O3DERenderer")
             result["supported_output_types"] = [str(k) for k in renderer.supported_output_types()]
-            if "distance_to_camera" in result["supported_output_types"]:
-                raise RuntimeError("distance_to_camera must not be declared (appendix A.2 still open)")
+            if "distance_to_camera" not in result["supported_output_types"]:
+                raise RuntimeError("distance_to_camera must remain declared after A.2 formula close")
 
             render_datas = list(getattr(renderer, "_render_data_objects", []) or [])
             if render_datas:
@@ -880,7 +881,7 @@ def run_real_host_official_env(evidence: Path, log_path: Path) -> dict:
                 "zero_request_frame_capture": result["request_frame_capture_calls"] == 0,
                 "single_create": result["native_create_count"] in (1, None),
                 "scene_generation_is_1": result["scene_generation"] in (1, None),
-                "distance_to_camera_not_declared": "distance_to_camera" not in result["supported_output_types"],
+                "distance_to_camera_declared": "distance_to_camera" in result["supported_output_types"],
                 "vram_peak_recorded": result["vram_peak_mb"] is not None,
                 "vram_under_cfg_cap": (
                     result["vram_peak_mb"] is not None and result["vram_peak_mb"] <= result["max_vram_mb"]

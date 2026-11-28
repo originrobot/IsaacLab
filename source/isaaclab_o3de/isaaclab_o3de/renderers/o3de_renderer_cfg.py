@@ -107,8 +107,9 @@ class O3DERendererCfg(RendererCfg):
     """Renderer configuration for the in-process O3DE RTX-standard backend.
 
     Declares the layouts actually delivered: ``rgb`` / ``rgba`` (Phase 1),
-    ``depth`` / ``distance_to_image_plane`` (Phase 1b / R13), and ``rgb_hdr``
-    (R16, 3ch float32). ``distance_to_camera``, ``albedo``, ``normals``, and
+    ``depth`` / ``distance_to_image_plane`` (Phase 1b / R13), ``rgb_hdr``
+    (R16, 3ch float32), and ``distance_to_camera`` (Phase 2 follow-up / A.2,
+    1ch float32). ``albedo``, ``normals``, and
     ``motion_vectors`` stay undeclared. ``num_envs>1`` is rendered
     by a single offscreen View posed and read back once per environment
     (R14); this is not a tiled render product and is not claimed equivalent
@@ -224,8 +225,9 @@ class O3DERendererCfg(RendererCfg):
         Phase 1 delivered ``rgb`` / ``rgba``. Phase 1b adds ``depth`` and
         ``distance_to_image_plane`` (same buffer, two aliases; 1ch float32).
         R16 adds ``rgb_hdr`` (3ch float32, pre-tonemap DisplayMapper Input).
-        ``distance_to_camera``, ``albedo``, ``normals``, ``motion_vectors``,
-        and other undeclared AOVs must not appear here so
+        Phase 2 follow-up adds ``distance_to_camera`` (1ch float32) after the
+        Atom pixel formula closed (appendix A.2). ``albedo``, ``normals``,
+        ``motion_vectors``, and other undeclared AOVs must not appear here so
         :meth:`CameraCfg.validate_config` rejects them at construction time.
         """
         return {
@@ -233,6 +235,7 @@ class O3DERendererCfg(RendererCfg):
             RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
             RenderBufferKind.DEPTH: RenderBufferSpec(1, wp.float32),
             RenderBufferKind.DISTANCE_TO_IMAGE_PLANE: RenderBufferSpec(1, wp.float32),
+            RenderBufferKind.DISTANCE_TO_CAMERA: RenderBufferSpec(1, wp.float32),
             RenderBufferKind.RGB_HDR: RenderBufferSpec(3, wp.float32),
         }
 
