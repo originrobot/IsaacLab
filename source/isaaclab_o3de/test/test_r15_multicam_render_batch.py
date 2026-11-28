@@ -60,12 +60,11 @@ from test_r10_o3de_renderer import (  # noqa: E402
 
 pytestmark = [pytest.mark.unit, pytest.mark.kitless]
 
-ALLOWED_OUTPUT_TYPES = {"rgb", "rgba", "depth", "distance_to_image_plane"}
+ALLOWED_OUTPUT_TYPES = {"rgb", "rgba", "depth", "distance_to_image_plane", "rgb_hdr"}
 FORBIDDEN_OUTPUT_TYPES = {
     "normals",
     "albedo",
     "motion_vectors",
-    "rgb_hdr",
     "distance_to_camera",
 }
 

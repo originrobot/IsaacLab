@@ -8,8 +8,9 @@
 Phase 1 delivered ``rgb`` / ``rgba``. Phase 1b (R13) additionally declares
 ``depth`` and ``distance_to_image_plane``. R14 adds a configurable VRAM /
 resource cap (appendix A.18) and documents the serial single-View strategy
-for ``num_envs>1``. This is not a tiled render product. This module must
-remain importable without Kit / ``isaacsim``.
+for ``num_envs>1``. R16 additionally declares ``rgb_hdr`` (3ch float32).
+This is not a tiled render product. This module must remain importable
+without Kit / ``isaacsim``.
 """
 
 from __future__ import annotations
@@ -105,9 +106,10 @@ def assert_resolved_o3de_renderer_cfg(renderer_cfg: object) -> "O3DERendererCfg"
 class O3DERendererCfg(RendererCfg):
     """Renderer configuration for the in-process O3DE RTX-standard backend.
 
-    Declares the layouts actually delivered: ``rgb`` / ``rgba`` (Phase 1) plus
-    ``depth`` / ``distance_to_image_plane`` (Phase 1b / R13). ``distance_to_camera``
-    stays undeclared until appendix A.2 is closed. ``num_envs>1`` is rendered
+    Declares the layouts actually delivered: ``rgb`` / ``rgba`` (Phase 1),
+    ``depth`` / ``distance_to_image_plane`` (Phase 1b / R13), and ``rgb_hdr``
+    (R16, 3ch float32). ``distance_to_camera``, ``albedo``, ``normals``, and
+    ``motion_vectors`` stay undeclared. ``num_envs>1`` is rendered
     by a single offscreen View posed and read back once per environment
     (R14); this is not a tiled render product and is not claimed equivalent
     to Isaac RTX tiled rendering. This configuration must remain importable
@@ -215,7 +217,9 @@ class O3DERendererCfg(RendererCfg):
 
         Phase 1 delivered ``rgb`` / ``rgba``. Phase 1b adds ``depth`` and
         ``distance_to_image_plane`` (same buffer, two aliases; 1ch float32).
-        ``distance_to_camera`` and undeclared AOVs must not appear here so
+        R16 adds ``rgb_hdr`` (3ch float32, pre-tonemap DisplayMapper Input).
+        ``distance_to_camera``, ``albedo``, ``normals``, ``motion_vectors``,
+        and other undeclared AOVs must not appear here so
         :meth:`CameraCfg.validate_config` rejects them at construction time.
         """
         return {
@@ -223,6 +227,7 @@ class O3DERendererCfg(RendererCfg):
             RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
             RenderBufferKind.DEPTH: RenderBufferSpec(1, wp.float32),
             RenderBufferKind.DISTANCE_TO_IMAGE_PLANE: RenderBufferSpec(1, wp.float32),
+            RenderBufferKind.RGB_HDR: RenderBufferSpec(3, wp.float32),
         }
 
     def validate_camera_cfg(self, camera_cfg: object) -> None:

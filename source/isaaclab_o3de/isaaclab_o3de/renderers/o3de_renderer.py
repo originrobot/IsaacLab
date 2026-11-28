@@ -38,7 +38,8 @@ Phase 1 contract (do not weaken):
   and must not re-enter ``Tick``. The observation path never calls
   ``request_frame_capture``.
 * Fail-closed: pin mismatch, timeout, host failure, unsupported kinds
-  (including ``distance_to_camera``, albedo, normals, and segmentation),
+  (including ``distance_to_camera``, albedo, normals, motion_vectors,
+  and segmentation),
   a depth readback that is not 1ch float32 ``R32_FLOAT`` or has an
   unrecognizable / illegal sentinel (NaN, non-finite raw values, invalid
   near/far or clipping behavior), non-zero skew, missing custom-frustum
@@ -62,6 +63,14 @@ Phase 1 contract (do not weaken):
   rendering. Cloning env0 into the other slices is fail-closed.
   Appendix A.18: ``max_vram_mb`` is a hard cap; exceeding it raises
   ``O3DERendererError`` without lowering the requested resolution.
+
+* R16 / PTC-42 additionally delivers ``rgb_hdr`` as 3ch float32 from the
+  live offscreen ``DisplayMapperPass.Input`` attachment (pre-tonemap
+  ``R16G16B16A16_FLOAT``). Transport is still CPU readback; this is not
+  zero-copy and is not claimed equivalent to Isaac RTX HDR. ``albedo``,
+  ``normals``, and ``motion_vectors`` remain undeclared: the G-Buffer
+  slots are unresolved MSAA (A.17), and a known camera displacement did
+  not close motion-vector units.
 
 * R15 / PTC-41 renders multiple Cameras (including different
   resolutions) through ordered serial ``render_batch``: each Camera
@@ -170,10 +179,21 @@ _DEFAULT_CLIPPING = (0.1, 20.0)
 _DEPTH_MISS_EPS = 1.0e-3
 _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane"})
-_DELIVERED_KINDS = _COLOR_KINDS | _DEPTH_KINDS
-_SUPPORTED_KIND_NAMES: tuple[str, ...] = ("rgb", "rgba", "depth", "distance_to_image_plane")
+_HDR_KINDS = frozenset({"rgb_hdr"})
+_DELIVERED_KINDS = _COLOR_KINDS | _DEPTH_KINDS | _HDR_KINDS
+_SUPPORTED_KIND_NAMES: tuple[str, ...] = (
+    "rgb",
+    "rgba",
+    "depth",
+    "distance_to_image_plane",
+    "rgb_hdr",
+)
 # Backward-compatible alias used by older tests / comments.
 _PHASE1_KINDS = _DELIVERED_KINDS
+_HDR_SLOT_NAME = "Input"
+_HDR_PASS_LEAF = "DisplayMapperPass"
+_HDR_FORMAT_NAME = "R16G16B16A16_FLOAT"
+_HDR_BYTES_PER_PIXEL = 8  # 4 x float16
 
 
 class O3DERendererError(RuntimeError):
@@ -373,6 +393,140 @@ def needs_depth_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
     return any(name in _DEPTH_KINDS for name in kinds)
 
 
+def needs_hdr_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
+    """Return True when any requested kind is the delivered HDR AOV."""
+    return any(name in _HDR_KINDS for name in kinds)
+
+
+def _normalize_format_token(format_name: str) -> str:
+    return "".join(ch for ch in str(format_name or "").upper() if ch.isalnum())
+
+
+def is_hdr_r16g16b16a16_float(format_name: str) -> bool:
+    """Return True when *format_name* is packed 4-channel float16 HDR."""
+    token = _normalize_format_token(format_name)
+    return token == "R16G16B16A16FLOAT" or token.endswith("R16G16B16A16FLOAT")
+
+
+def unpack_hdr_r16g16b16a16_float(
+    raw: bytes,
+    width: int,
+    height: int,
+    *,
+    bytes_per_row: int | None = None,
+    byte_count: int | None = None,
+) -> np.ndarray:
+    """Unpack ``R16G16B16A16_FLOAT`` to a C-contiguous ``(H, W, 3)`` float32 RGB image.
+
+    Channel-count fields from Native Host are ignored: only the format name
+    and byte size are authoritative. Size / pitch mismatches raise
+    :class:`O3DERendererError` instead of falling back to LDR ``rgb``.
+    """
+    if width <= 0 or height <= 0:
+        raise O3DERendererError(f"invalid rgb_hdr size {width}x{height}; fail-closed")
+    payload = raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+    if isinstance(payload, memoryview):
+        payload = payload.tobytes()
+    total = int(byte_count) if byte_count else len(payload)
+    if total > len(payload):
+        raise O3DERendererError(
+            f"rgb_hdr byte_count={total} exceeds copied buffer {len(payload)}; fail-closed"
+        )
+    tight_row = width * _HDR_BYTES_PER_PIXEL
+    if bytes_per_row is None or int(bytes_per_row) <= 0:
+        if height > 0 and total % height == 0:
+            bytes_per_row = int(total // height)
+        else:
+            bytes_per_row = tight_row
+    bytes_per_row = int(bytes_per_row)
+    if bytes_per_row < tight_row:
+        raise O3DERendererError(
+            f"rgb_hdr bytes_per_row={bytes_per_row} is smaller than {tight_row}; fail-closed"
+        )
+    needed = bytes_per_row * height
+    if len(payload) < needed:
+        raise O3DERendererError(
+            "rgb_hdr staging is smaller than declared descriptor: "
+            f"{len(payload)} < {needed} ({width}x{height}, bytes_per_row={bytes_per_row})"
+        )
+    if bytes_per_row == tight_row:
+        rgba = np.frombuffer(payload, dtype=np.float16, count=width * height * 4).reshape(height, width, 4).copy()
+    else:
+        rows = [
+            np.frombuffer(payload, dtype=np.float16, offset=y * bytes_per_row, count=width * 4).copy()
+            for y in range(height)
+        ]
+        rgba = np.stack(rows, axis=0).reshape(height, width, 4)
+    if not np.isfinite(rgba).all():
+        raise O3DERendererError("rgb_hdr contains non-finite values; fail-closed")
+    return np.ascontiguousarray(rgba[..., :3].astype(np.float32, copy=False))
+
+
+def _walk_pass_bindings(node: dict, acc: list[dict], pipeline: dict) -> None:
+    hierarchy = list(node.get("pass_hierarchy") or [])
+    path = str(node.get("path") or "")
+    for binding in node.get("bindings") or []:
+        att = binding.get("attachment") or {}
+        desc = att.get("image_descriptor") or {}
+        acc.append(
+            {
+                "pipeline_id": pipeline.get("id") or pipeline.get("name"),
+                "pipeline_template": pipeline.get("root_pass_template"),
+                "is_render_to_texture": bool(node.get("is_render_to_texture")),
+                "pass_name": node.get("name"),
+                "pass_path": path,
+                "pass_hierarchy": hierarchy,
+                "slot": binding.get("slot"),
+                "format": desc.get("format"),
+                "sample_count": desc.get("sample_count"),
+            }
+        )
+    for child in node.get("children") or []:
+        if isinstance(child, dict):
+            _walk_pass_bindings(child, acc, pipeline)
+
+
+def _extract_pass_slots(tree_doc: dict) -> list[dict]:
+    acc: list[dict] = []
+    for pipeline in tree_doc.get("pipelines") or []:
+        root = pipeline.get("tree") or {}
+        if root:
+            _walk_pass_bindings(root, acc, pipeline)
+    return acc
+
+
+def _is_offscreen_slot(rec: dict) -> bool:
+    ident = str(rec.get("pipeline_id") or "")
+    template = str(rec.get("pipeline_template") or "")
+    return (
+        ident.startswith("IsaacLabOffscreen")
+        or "RenderToTexture" in template
+        or bool(rec.get("is_render_to_texture"))
+    )
+
+
+def resolve_display_mapper_input_hierarchy(tree_doc: dict) -> list[str]:
+    """Return the live offscreen ``DisplayMapperPass`` hierarchy for slot ``Input``."""
+    matches = [
+        rec
+        for rec in _extract_pass_slots(tree_doc)
+        if _is_offscreen_slot(rec)
+        and str(rec.get("pass_path") or "").split(".")[-1] == _HDR_PASS_LEAF
+        and rec.get("slot") == _HDR_SLOT_NAME
+    ]
+    if not matches:
+        raise O3DERendererError(
+            "live pass tree has no offscreen DisplayMapperPass.Input slot; "
+            "refusing to declare or read rgb_hdr"
+        )
+    hierarchy = list(matches[0].get("pass_hierarchy") or [])
+    if not hierarchy or hierarchy[-1] != _HDR_PASS_LEAF:
+        raise O3DERendererError(
+            f"DisplayMapperPass.Input hierarchy is unusable: {hierarchy!r}; fail-closed"
+        )
+    return hierarchy
+
+
 def unpack_depth_linear_r32(
     raw: bytes,
     width: int,
@@ -516,6 +670,7 @@ class O3DERenderData:
     staging_env_idx: int = 0
     filled_env_slices: set[int] = field(default_factory=set)
     isolation: dict[str, Any] = field(default_factory=dict)
+    active_submit: str | None = None
 
 
 def _as_numpy(value: Any, dtype: np.dtype | type = np.float32) -> np.ndarray:
@@ -703,6 +858,7 @@ class O3DERenderer(BaseRenderer):
         self._vram_probe: Any | None = None
         self.vram_samples: list[dict[str, Any]] = []
         self.vram_peak_mb: float | None = None
+        self._hdr_hierarchy_by_view: dict[int, list[str]] = {}
 
     def _fail(self, reason: str, *, sticky: bool = True) -> None:
         if sticky:
@@ -1493,16 +1649,20 @@ class O3DERenderer(BaseRenderer):
                 f"pos={len(data.env_positions)} quat={len(data.env_orientations)} "
                 f"instance_count={instance_count}"
             )
-        aovs: list[int] = []
+        submissions: list[tuple[str, int]] = []
         if needs_color_aov(data.kinds):
-            aovs.append(OFFSCREEN_AOV_COLOR)
+            submissions.append(("color", OFFSCREEN_AOV_COLOR))
+        if needs_hdr_aov(data.kinds):
+            submissions.append(("hdr", OFFSCREEN_AOV_COLOR))
         if needs_depth_aov(data.kinds):
-            aovs.append(OFFSCREEN_AOV_DEPTH_LINEAR)
-        if not aovs:
+            submissions.append(("depth", OFFSCREEN_AOV_DEPTH_LINEAR))
+        if not submissions:
             self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
         data.filled_env_slices.clear()
         data.staging_by_kind.clear()
         view_id = int(data.view_ids[0])
+        if needs_hdr_aov(data.kinds):
+            self._resolve_hdr_hierarchy(view_id)
         self._enforce_vram_budget(
             where="render:before_serial_loop", width=data.width, height=data.height
         )
@@ -1514,16 +1674,27 @@ class O3DERenderer(BaseRenderer):
             self._apply_stored_env_pose(data, env_idx)
             data.staging_env_idx = int(env_idx)
             pin = dict(data.pending_pin)
-            for aov in aovs:
+            for submit_kind, aov in submissions:
+                data.active_submit = submit_kind
                 if not first_submit:
                     data.pending_capture_id = None
                 first_submit = False
-                capture_id = self._submit_aov(view_id, pin, aov)
+                if submit_kind == "hdr":
+                    capture_id = self._submit_aov(
+                        view_id,
+                        pin,
+                        aov,
+                        slot_name=_HDR_SLOT_NAME,
+                        pass_hierarchy=list(self._hdr_hierarchy_by_view[view_id]),
+                    )
+                else:
+                    capture_id = self._submit_aov(view_id, pin, aov)
                 pin["capture_id"] = int(capture_id)
                 data.pending_pin = _pin_values(pin)
                 data.pending_capture_id = int(capture_id)
                 self._pump_until_complete(data)
             data.filled_env_slices.add(int(env_idx))
+        data.active_submit = None
         missing = [idx for idx in range(instance_count) if idx not in data.filled_env_slices]
         if missing:
             self._fail(
@@ -1535,8 +1706,62 @@ class O3DERenderer(BaseRenderer):
         """Submit the Color AOV. Kept as a named wrapper for R12 fail-injection hooks."""
         return self._submit_aov(view_id, pin, OFFSCREEN_AOV_COLOR)
 
-    def _submit_aov(self, view_id: int, pin: dict[str, Any], aov: int) -> int:
+    def _resolve_hdr_hierarchy(self, view_id: int) -> list[str]:
+        """Cache the live DisplayMapperPass.Input hierarchy for *view_id*."""
+        cached = self._hdr_hierarchy_by_view.get(int(view_id))
+        if cached:
+            return list(cached)
+        last_error: str | None = None
+        timeout = max(1, int(self.cfg.readback_timeout_ticks))
+        for attempt in range(timeout):
+            try:
+                raw = self._host_call("dump_live_pass_tree")
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"{type(exc).__name__}: {exc}"
+                self._host_call("tick")
+                continue
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8")
+            if not isinstance(raw, str) or not raw.strip():
+                last_error = "dump_live_pass_tree returned an empty result"
+                self._host_call("tick")
+                continue
+            try:
+                tree_doc = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                last_error = f"dump_live_pass_tree is not JSON: {exc}"
+                self._host_call("tick")
+                continue
+            try:
+                hierarchy = resolve_display_mapper_input_hierarchy(tree_doc)
+            except O3DERendererError as exc:
+                last_error = str(exc)
+                self._host_call("tick")
+                continue
+            self._hdr_hierarchy_by_view[int(view_id)] = list(hierarchy)
+            return list(hierarchy)
+        self._fail(
+            "could not resolve live DisplayMapperPass.Input for rgb_hdr after "
+            f"{timeout} ticks ({last_error}); refusing to fall back to LDR rgb"
+        )
+        raise AssertionError("unreachable")
+
+    def _submit_aov(
+        self,
+        view_id: int,
+        pin: dict[str, Any],
+        aov: int,
+        *,
+        slot_name: str | None = None,
+        pass_hierarchy: list[str] | None = None,
+    ) -> int:
         extra: dict[str, Any] = {}
+        if slot_name is not None:
+            extra["slot_name"] = slot_name
+        if pass_hierarchy is not None:
+            extra["pass_hierarchy"] = list(pass_hierarchy)
         if self._inject_slot_name is not None:
             extra["slot_name"] = self._inject_slot_name
         if self._inject_pass_hierarchy is not None:
@@ -1824,12 +2049,43 @@ class O3DERenderer(BaseRenderer):
         format_name = str(copied.get("format") or copied.get("format_name") or "")
         channels = copied.get("channels")
         channels_i = int(channels) if channels is not None else None
+        is_hdr = getattr(data, "active_submit", None) == "hdr" or is_hdr_r16g16b16a16_float(format_name)
         is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
             format_name, channels=channels_i, aov=aov
         )
+        if is_hdr:
+            return self._copy_staging_hdr(data, copied)
         if is_depth or (needs_depth_aov(data.kinds) and not needs_color_aov(data.kinds) and aov != OFFSCREEN_AOV_COLOR):
             return self._copy_staging_depth(data, copied)
         return self._copy_staging_color(data, copied)
+
+    def _copy_staging_hdr(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
+        raw = copied["data"]
+        width = int(copied.get("width") or data.width)
+        height = int(copied.get("height") or data.height)
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        if not is_hdr_r16g16b16a16_float(format_name):
+            self._fail(
+                "rgb_hdr requires R16G16B16A16_FLOAT DisplayMapperPass.Input, "
+                f"got format={format_name!r}; refusing to fall back to LDR rgb"
+            )
+        bytes_per_row = copied.get("bytes_per_row") or copied.get("bytesPerRow")
+        byte_count = copied.get("byte_count") or copied.get("byteCount") or len(raw)
+        try:
+            rgb = unpack_hdr_r16g16b16a16_float(
+                raw,
+                width,
+                height,
+                bytes_per_row=int(bytes_per_row) if bytes_per_row else None,
+                byte_count=int(byte_count) if byte_count else None,
+            )
+        except O3DERendererError as exc:
+            self._fail(str(exc))
+        if "rgb_hdr" in data.kinds:
+            self._write_env_staging_slice(data, "rgb_hdr", rgb)
+        copied = dict(copied)
+        copied["_cpu_rgb_hdr"] = rgb
+        return copied
 
     def _copy_staging_color(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
         raw = copied["data"]
@@ -1923,6 +2179,20 @@ class O3DERenderer(BaseRenderer):
         aov = int(copied.get("aov") or 0)
         channels = copied.get("channels")
         channels_i = int(channels) if channels is not None else None
+        if getattr(data, "active_submit", None) == "hdr" or is_hdr_r16g16b16a16_float(format_name) or "_cpu_rgb_hdr" in copied:
+            if not is_hdr_r16g16b16a16_float(format_name) and not format_name:
+                self._fail("rgb_hdr readback descriptor is missing a format; fail-closed")
+            if format_name and not is_hdr_r16g16b16a16_float(format_name):
+                self._fail(
+                    "rgb_hdr requires R16G16B16A16_FLOAT DisplayMapperPass.Input, "
+                    f"got format={format_name!r}; refusing to fall back to LDR rgb"
+                )
+            sample_count = copied.get("sample_count") or copied.get("sampleCount")
+            if sample_count not in (None, 1, 1.0):
+                self._fail(
+                    f"rgb_hdr sample_count must be 1 (resolved), got {sample_count}; fail-closed"
+                )
+            return
         is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
             format_name, channels=channels_i, aov=aov
         ) or "_cpu_depth" in copied

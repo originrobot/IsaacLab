@@ -505,9 +505,12 @@ def test_c1_all_abstract_methods_implemented_and_instantiable():
         RenderBufferKind.RGBA,
         RenderBufferKind.DEPTH,
         RenderBufferKind.DISTANCE_TO_IMAGE_PLANE,
+        RenderBufferKind.RGB_HDR,
     }
     assert RenderBufferKind.DISTANCE_TO_CAMERA not in supported
     assert RenderBufferKind.ALBEDO not in supported
+    assert RenderBufferKind.NORMALS not in supported
+    assert RenderBufferKind.MOTION_VECTORS not in supported
     # HEAD BaseRenderer deleted prepare_cameras; this renderer must not revive it.
     assert "prepare_cameras" not in type(renderer).__dict__
     assert "prepare_cameras" not in type(renderer).__mro__[1].__dict__
