@@ -71,6 +71,13 @@ Phase 1 contract (do not weaken):
   ``normals``, and ``motion_vectors`` remain undeclared: the G-Buffer
   slots are unresolved MSAA (A.17), and a known camera displacement did
   not close motion-vector units.
+* R17 / PTC-43 records a timing ledger on the renderer / native context:
+  ``Tick`` wall time, readback wait, CPU staging copy, and device copy.
+  Each field names its measured source. GPU timestamps are explicit
+  unmeasured fields (the Native Host does not expose them; this round
+  does not rebuild the ``.pyd``). Viewer CPU observation spans are not
+  used and are not interpreted as image zero-copy. ``frame_transport``
+  remains ``cpu_readback``.
 
 * R15 / PTC-41 renders multiple Cameras (including different
   resolutions) through ordered serial ``render_batch``: each Camera
@@ -125,6 +132,7 @@ import json
 import logging
 import math
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -134,6 +142,7 @@ import numpy as np
 from isaaclab.renderers.base_renderer import BaseRenderer
 from isaaclab.renderers.output_contract import RenderBufferKind, RenderBufferSpec
 from isaaclab_o3de.renderers.o3de_renderer_cfg import O3DERendererCfg
+from isaaclab_o3de.renderers.timing_ledger import finalize_frame_ledger, make_capture_ledger
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -671,6 +680,8 @@ class O3DERenderData:
     filled_env_slices: set[int] = field(default_factory=set)
     isolation: dict[str, Any] = field(default_factory=dict)
     active_submit: str | None = None
+    pending_capture_ledgers: list[dict[str, Any]] = field(default_factory=list)
+    last_frame_ledger: dict[str, Any] | None = None
 
 
 def _as_numpy(value: Any, dtype: np.dtype | type = np.float32) -> np.ndarray:
@@ -859,6 +870,8 @@ class O3DERenderer(BaseRenderer):
         self.vram_samples: list[dict[str, Any]] = []
         self.vram_peak_mb: float | None = None
         self._hdr_hierarchy_by_view: dict[int, list[str]] = {}
+        self.timing_ledgers: list[dict[str, Any]] = []
+        self.last_frame_ledger: dict[str, Any] | None = None
 
     def _fail(self, reason: str, *, sticky: bool = True) -> None:
         if sticky:
@@ -1660,6 +1673,8 @@ class O3DERenderer(BaseRenderer):
             self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
         data.filled_env_slices.clear()
         data.staging_by_kind.clear()
+        data.pending_capture_ledgers.clear()
+        data.last_frame_ledger = None
         view_id = int(data.view_ids[0])
         if needs_hdr_aov(data.kinds):
             self._resolve_hdr_hierarchy(view_id)
@@ -1923,6 +1938,18 @@ class O3DERenderer(BaseRenderer):
             return bool(flag())
         return bool(flag)
 
+    def _context_tick_native_total(self, ctx: Any) -> float | None:
+        ledger = getattr(ctx, "tick_ledger", None)
+        if not isinstance(ledger, dict):
+            return None
+        total = ledger.get("total_native_wall_s")
+        if total is None:
+            return None
+        try:
+            return float(total)
+        except (TypeError, ValueError):
+            return None
+
     def _pump_until_complete(self, data: O3DERenderData) -> None:
         capture_id = int(data.pending_capture_id or 0)
         timeout = int(self.cfg.readback_timeout_ticks)
@@ -1933,26 +1960,46 @@ class O3DERenderer(BaseRenderer):
         # Waiting loop pumps only NativeHost.Tick. sim.step() is forbidden here.
         ticks = 0
         info = None
+        tick_wall_s = 0.0
+        native_wall_s = 0.0
+        native_available = False
+        wait_t0 = time.perf_counter()
         while ticks < timeout:
+            native_before = self._context_tick_native_total(ctx)
+            tick_t0 = time.perf_counter()
             try:
                 tick()
             except O3DERendererError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._fail(f"NativeHost.Tick failed while waiting for readback: {type(exc).__name__}: {exc}")
+            tick_wall_s += time.perf_counter() - tick_t0
+            native_after = self._context_tick_native_total(ctx)
+            if native_before is not None and native_after is not None:
+                native_wall_s += max(0.0, native_after - native_before)
+                native_available = True
             ticks += 1
             if self._context_is_failed(ctx):
                 self._fail("Native Context entered FAILED while waiting for offscreen readback")
             info = self._poll_capture(capture_id)
             if info is not None:
                 break
+        readback_wait_wall_s = time.perf_counter() - wait_t0
         if info is None:
             frame_id = data.pending_pin.get("frame_id") if data.pending_pin else None
             self._fail(
                 f"offscreen readback timed out after {timeout} ticks "
                 f"(capture_id={capture_id}, frame_id={frame_id})"
             )
-        self._accept_completed(data, capture_id, info)
+        self._accept_completed(
+            data,
+            capture_id,
+            info,
+            tick_count=ticks,
+            tick_wall_s=tick_wall_s,
+            readback_wait_wall_s=readback_wait_wall_s,
+            tick_native_wall_s=native_wall_s if native_available else None,
+        )
 
     def _poll_capture(self, capture_id: int) -> dict[str, Any] | None:
         for name in ("poll", "poll_offscreen_readback"):
@@ -1967,7 +2014,17 @@ class O3DERenderer(BaseRenderer):
         self._fail("Native Host API 'poll' / 'poll_offscreen_readback' is missing")
         raise AssertionError("unreachable")
 
-    def _accept_completed(self, data: O3DERenderData, capture_id: int, info: dict[str, Any]) -> None:
+    def _accept_completed(
+        self,
+        data: O3DERenderData,
+        capture_id: int,
+        info: dict[str, Any],
+        *,
+        tick_count: int,
+        tick_wall_s: float,
+        readback_wait_wall_s: float,
+        tick_native_wall_s: float | None,
+    ) -> None:
         if not isinstance(info, dict):
             self._fail(f"poll returned a non-dict readback descriptor: {type(info)!r}")
         if capture_id in data.discarded_capture_ids or info.get("discarded"):
@@ -1996,9 +2053,24 @@ class O3DERenderer(BaseRenderer):
             self._fail(
                 f"frame pin mismatch: prepared {expected} vs readback {returned_pin}; fail-closed"
             )
+        cpu_t0 = time.perf_counter()
         copied = self._copy_staging(capture_id, data)
+        cpu_copy_wall_s = time.perf_counter() - cpu_t0
         self._verify_descriptor(data, copied)
         data.completed_pin = dict(expected)
+        data.pending_capture_ledgers.append(
+            make_capture_ledger(
+                capture_id=int(capture_id),
+                view_id=int(data.view_ids[0]) if data.view_ids else -1,
+                env_idx=int(data.staging_env_idx),
+                submit_kind=getattr(data, "active_submit", None),
+                tick_count=int(tick_count),
+                tick_wall_s=float(tick_wall_s),
+                readback_wait_wall_s=float(readback_wait_wall_s),
+                cpu_copy_wall_s=float(cpu_copy_wall_s),
+                tick_native_wall_s=tick_native_wall_s,
+            )
+        )
 
     def _copy_staging(self, capture_id: int, data: O3DERenderData) -> dict[str, Any]:
         copied = None
@@ -2244,12 +2316,33 @@ class O3DERenderer(BaseRenderer):
                 f"(filled={sorted(data.filled_env_slices)}, expected={list(expected_slices)}); "
                 "refusing to clone env0 or return a partial batch"
             )
+        device_t0 = time.perf_counter()
         self._copy_staging_to_device(data)
+        device_copy_wall_s = time.perf_counter() - device_t0
+        self._finalize_timing_ledger(data, device_copy_wall_s=device_copy_wall_s)
         self._bind_capture_info(data, camera_data, expected)
         data.pending_pin = None
         data.pending_capture_id = None
         data.staging_by_kind.clear()
         data.completed_pin = None
+
+    def _finalize_timing_ledger(self, data: O3DERenderData, *, device_copy_wall_s: float) -> None:
+        """Seal the per-frame timing ledger after the device copy. Never claims GPU time or zero-copy."""
+        if not data.pending_capture_ledgers:
+            self._fail("read_output has no capture timing ledger; refusing to invent GPU or copy times")
+        device = str(getattr(data.spec, "device", "cpu"))
+        ledger = finalize_frame_ledger(
+            list(data.pending_capture_ledgers),
+            device_copy_wall_s=float(device_copy_wall_s),
+            kinds=tuple(data.kinds),
+            width=int(data.width),
+            height=int(data.height),
+            device=device,
+        )
+        data.last_frame_ledger = ledger
+        self.last_frame_ledger = ledger
+        self.timing_ledgers.append(ledger)
+        data.pending_capture_ledgers.clear()
 
     def _copy_staging_to_device(self, data: O3DERenderData) -> None:
         """Explicit CPU staging -> camera buffer copy onto ``spec.device``. Never zero-copy."""
@@ -2295,6 +2388,7 @@ class O3DERenderer(BaseRenderer):
         data.pending_capture_id = None
         data.completed_pin = None
         data.staging_by_kind.clear()
+        data.pending_capture_ledgers.clear()
         data.filled_env_slices.clear()
         data.staging_env_idx = 0
         data.provisional_frame_id = None
@@ -2325,6 +2419,7 @@ class O3DERenderer(BaseRenderer):
         data.pending_capture_id = None
         data.completed_pin = None
         data.staging_by_kind.clear()
+        data.pending_capture_ledgers.clear()
         data.output_data = None
         data.cleaned = True
         self._render_data_objects = [item for item in self._render_data_objects if item is not data]

@@ -38,6 +38,7 @@ import hashlib
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -168,6 +169,13 @@ class O3DENativeContext:
         self._step_readback_complete = False
         self._step_display_ticks = 0
         self._step_native_ticks = 0
+        # R17: wall-clock around native_module().tick() only. Not GPU time.
+        self.tick_ledger: dict[str, Any] = {
+            "count": 0,
+            "total_native_wall_s": 0.0,
+            "last_native_wall_s": None,
+            "source": "time.perf_counter around native_module().tick() only",
+        }
 
     # ------------------------------------------------------------------
     # construction / acquire
@@ -636,10 +644,15 @@ class O3DENativeContext:
         self._require_live(allow_pending=True)
         previous = self._state
         self._state = ContextState.TICKING
+        tick_t0 = time.perf_counter()
         try:
             self.native_module().tick()
         except Exception as exc:  # noqa: BLE001
             self._fail(f"tick failed: {type(exc).__name__}: {exc}")
+        tick_wall_s = time.perf_counter() - tick_t0
+        self.tick_ledger["count"] = int(self.tick_ledger.get("count") or 0) + 1
+        self.tick_ledger["last_native_wall_s"] = float(tick_wall_s)
+        self.tick_ledger["total_native_wall_s"] = float(self.tick_ledger.get("total_native_wall_s") or 0.0) + float(tick_wall_s)
         self._step_native_ticks += 1
         self._step_owner_ticked = True
         if self.native_module().scene_ready() and previous in (

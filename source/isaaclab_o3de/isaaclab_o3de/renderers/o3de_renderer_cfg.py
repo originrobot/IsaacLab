@@ -147,7 +147,13 @@ class O3DERendererCfg(RendererCfg):
     """If True, the later renderer may Create a host when none is open. If False, attach only."""
 
     headless: bool = False
-    """Phase 1 default is a windowed host. ``True`` is construction-time fail-closed (A.6)."""
+    """Default remains a windowed host.
+
+    Appendix A.6 is only conditionally closed (R04: console-mode + DX12 is
+    feasible). Windowless sessions must be process-isolated, and windowless
+    ``Close`` is not a clean destructor. R17 keeps construction-time
+    fail-closed for ``True`` and does not change this default.
+    """
 
     offscreen_width: int | None = None
     """Offscreen view width. ``None`` uses ``CameraCfg.width``."""
@@ -183,7 +189,7 @@ class O3DERendererCfg(RendererCfg):
     """Timeouts, format mismatches, and host faults must raise. This cannot be disabled."""
 
     frame_transport: Literal["cpu_readback"] = "cpu_readback"
-    """Phase 1 only supports Atom attachment readback to CPU, then a copy onto ``spec.device``."""
+    """Only CPU readback is supported. R17 does not add a zero-copy transport."""
 
     max_vram_mb: int = 16384
     """Appendix A.18 VRAM / resource cap in mebibytes.
