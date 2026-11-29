@@ -98,7 +98,7 @@ def test_resolve_presets_depth_with_o3de_validates_and_keeps_depth():
 
 @pytest.mark.parametrize(
     "unsupported_preset",
-    ["semantic_segmentation", "simple_shading_full_mdl"],
+    ["albedo", "simple_shading_full_mdl"],
 )
 def test_resolve_presets_unsupported_kind_with_o3de_fails_closed(unsupported_preset):
     cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", unsupported_preset})
@@ -108,6 +108,14 @@ def test_resolve_presets_unsupported_kind_with_o3de_fails_closed(unsupported_pre
     with pytest.raises(ValueError, match="only supports data types"):
         validate(cfg)
     assert camera.data_types == [unsupported_preset] or unsupported_preset in camera.data_types
+
+
+def test_resolve_presets_semantic_segmentation_with_o3de_validates():
+    cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", "semantic_segmentation"})
+    camera = _tiled_camera(cfg)
+    assert isinstance(camera.renderer_cfg, O3DERendererCfg)
+    assert camera.data_types == ["semantic_segmentation"]
+    validate(cfg)
 
 
 def test_default_path_without_renderer_o3de_stays_on_newton():

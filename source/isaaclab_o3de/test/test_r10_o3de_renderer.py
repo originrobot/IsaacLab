@@ -507,8 +507,13 @@ def test_c1_all_abstract_methods_implemented_and_instantiable():
         RenderBufferKind.DISTANCE_TO_IMAGE_PLANE,
         RenderBufferKind.DISTANCE_TO_CAMERA,
         RenderBufferKind.RGB_HDR,
+        RenderBufferKind.SEMANTIC_SEGMENTATION,
+        RenderBufferKind.INSTANCE_SEGMENTATION,
     }
     assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
+    assert RenderBufferKind.SEMANTIC_SEGMENTATION in supported
+    assert RenderBufferKind.INSTANCE_SEGMENTATION in supported
+    assert RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST not in supported
     assert RenderBufferKind.ALBEDO not in supported
     assert RenderBufferKind.NORMALS not in supported
     assert RenderBufferKind.MOTION_VECTORS not in supported

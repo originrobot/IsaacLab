@@ -9,6 +9,11 @@ Phase 1 delivered ``rgb`` / ``rgba``. Phase 1b (R13) additionally declares
 ``depth`` and ``distance_to_image_plane``. R14 adds a configurable VRAM /
 resource cap (appendix A.18) and documents the serial single-View strategy
 for ``num_envs>1``. R16 additionally declares ``rgb_hdr`` (3ch float32).
+R18 additionally declares ``semantic_segmentation`` and
+``instance_segmentation`` after a live A.17-verified ID pass.
+Colorize on is 4ch uint8; colorize off is 1ch int32. Labels come from
+baked ``isaaclab_o3de`` robot mapping, not a UsdSemantics.LabelsAPI
+runtime. ``instance_id_segmentation_fast`` remains undeclared.
 This is not a tiled render product. This module must remain importable
 without Kit / ``isaacsim``.
 """
@@ -166,19 +171,21 @@ class O3DERendererCfg(RendererCfg):
     """Depth miss-pixel behavior, aligned with the RTX field name for CameraCfg forwarding."""
 
     colorize_semantic_segmentation: bool = True
-    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+    """When True, ``semantic_segmentation`` is 4ch uint8 using the official
+    ``random_color_from_id`` palette. When False, it is 1ch int32 stable ids."""
 
     colorize_instance_segmentation: bool = True
-    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+    """When True, ``instance_segmentation`` is 4ch uint8 using the official
+    ``random_color_from_id`` palette. When False, it is 1ch int32 stable ids."""
 
     colorize_instance_id_segmentation: bool = True
-    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+    """Kept fail-closed: ``instance_id_segmentation_fast`` is not delivered."""
 
     semantic_filter: str | list[str] = "*:*"
-    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+    """Kept fail-closed at the Phase 1 default; a non-default filter was not live-verified."""
 
     semantic_segmentation_mapping: dict = field(default_factory=dict)
-    """Kept as a rejected / deferred validation entry until segmentation is delivered."""
+    """Kept fail-closed empty. Colors come from the official palette, not this mapping."""
 
     async_rendering: bool = False
     """Phase 1 is synchronous. ``True`` is construction-time fail-closed."""
@@ -226,10 +233,19 @@ class O3DERendererCfg(RendererCfg):
         ``distance_to_image_plane`` (same buffer, two aliases; 1ch float32).
         R16 adds ``rgb_hdr`` (3ch float32, pre-tonemap DisplayMapper Input).
         Phase 2 follow-up adds ``distance_to_camera`` (1ch float32) after the
-        Atom pixel formula closed (appendix A.2). ``albedo``, ``normals``,
-        ``motion_vectors``, and other undeclared AOVs must not appear here so
-        :meth:`CameraCfg.validate_config` rejects them at construction time.
+        Atom pixel formula closed (appendix A.2). That alias remains
+        conditionally closed; it is not removed and is not claimed as an
+        unconditional close. R18 adds ``semantic_segmentation`` and
+        ``instance_segmentation`` (colorize on: 4ch uint8; off: 1ch int32).
+        ``albedo``, ``normals``, ``motion_vectors``,
+        ``instance_id_segmentation_fast``, and other undeclared AOVs must not
+        appear here so :meth:`CameraCfg.validate_config` rejects them at
+        construction time.
         """
+
+        def segmentation_spec(colorize: bool) -> RenderBufferSpec:
+            return RenderBufferSpec(4, wp.uint8) if colorize else RenderBufferSpec(1, wp.int32)
+
         return {
             RenderBufferKind.RGB: RenderBufferSpec(3, wp.uint8),
             RenderBufferKind.RGBA: RenderBufferSpec(4, wp.uint8),
@@ -237,6 +253,8 @@ class O3DERendererCfg(RendererCfg):
             RenderBufferKind.DISTANCE_TO_IMAGE_PLANE: RenderBufferSpec(1, wp.float32),
             RenderBufferKind.DISTANCE_TO_CAMERA: RenderBufferSpec(1, wp.float32),
             RenderBufferKind.RGB_HDR: RenderBufferSpec(3, wp.float32),
+            RenderBufferKind.SEMANTIC_SEGMENTATION: segmentation_spec(self.colorize_semantic_segmentation),
+            RenderBufferKind.INSTANCE_SEGMENTATION: segmentation_spec(self.colorize_instance_segmentation),
         }
 
     def validate_camera_cfg(self, camera_cfg: object) -> None:
@@ -333,14 +351,23 @@ class O3DERendererCfg(RendererCfg):
                 f"got {self.multi_env_strategy!r}. Tiled render product is not delivered "
                 "and is not claimed equivalent to Isaac RTX."
             )
-        if not self._segmentation_kinds_declared():
-            for field_name, default in _SEGMENTATION_FIELD_DEFAULTS.items():
-                value = getattr(self, field_name)
-                if value != default:
-                    raise ValueError(
-                        f"O3DERendererCfg.{field_name}={value!r} is not the Phase 1 default and "
-                        "segmentation is not in supported_output_types(); refusing to start."
-                    )
+        # R18 delivers semantic/instance colorize flags. Unverified segmentation
+        # fields stay fail-closed even after those kinds are declared.
+        if self.semantic_filter != _SEGMENTATION_FIELD_DEFAULTS["semantic_filter"]:
+            raise ValueError(
+                f"O3DERendererCfg.semantic_filter={self.semantic_filter!r} is not the delivered "
+                "default and was not live-verified; refusing to start."
+            )
+        if self.semantic_segmentation_mapping != _SEGMENTATION_FIELD_DEFAULTS["semantic_segmentation_mapping"]:
+            raise ValueError(
+                "O3DERendererCfg.semantic_segmentation_mapping is not empty; colors come from "
+                "the official random_color_from_id palette, not this mapping. Refusing to start."
+            )
+        if self.colorize_instance_id_segmentation != _SEGMENTATION_FIELD_DEFAULTS["colorize_instance_id_segmentation"]:
+            raise ValueError(
+                "O3DERendererCfg.colorize_instance_id_segmentation is not delivered; "
+                "instance_id_segmentation_fast is not in supported_output_types(); refusing to start."
+            )
 
 
 def _install_camera_cfg_validation_hook() -> None:

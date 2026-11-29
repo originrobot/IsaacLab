@@ -255,7 +255,7 @@ def test_official_preset_parse_depth_is_now_supported() -> None:
 
 @pytest.mark.parametrize(
     "preset",
-    ["albedo", "semantic_segmentation"],
+    ["albedo", "simple_shading_full_mdl"],
 )
 def test_official_preset_parse_unsupported_kind_is_fail_closed(preset: str) -> None:
     cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", preset})

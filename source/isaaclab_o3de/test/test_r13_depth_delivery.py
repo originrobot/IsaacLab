@@ -268,7 +268,7 @@ def test_size_mismatch_is_fail_closed():
     renderer.close()
 
 
-@pytest.mark.parametrize("kind", ["albedo", "normals", "semantic_segmentation"])
+@pytest.mark.parametrize("kind", ["albedo", "normals", "instance_id_segmentation_fast"])
 def test_undeclared_kinds_remain_fail_closed(kind: str):
     camera = _camera_cfg(data_types=[kind])
     assert list(camera.data_types) == [kind]

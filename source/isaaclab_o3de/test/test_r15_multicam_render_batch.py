@@ -60,11 +60,21 @@ from test_r10_o3de_renderer import (  # noqa: E402
 
 pytestmark = [pytest.mark.unit, pytest.mark.kitless]
 
-ALLOWED_OUTPUT_TYPES = {"rgb", "rgba", "depth", "distance_to_image_plane", "distance_to_camera", "rgb_hdr"}
+ALLOWED_OUTPUT_TYPES = {
+    "rgb",
+    "rgba",
+    "depth",
+    "distance_to_image_plane",
+    "distance_to_camera",
+    "rgb_hdr",
+    "semantic_segmentation",
+    "instance_segmentation",
+}
 FORBIDDEN_OUTPUT_TYPES = {
     "normals",
     "albedo",
     "motion_vectors",
+    "instance_id_segmentation_fast",
 }
 
 MANAGER_TASK = "Isaac-Cartpole-Camera"

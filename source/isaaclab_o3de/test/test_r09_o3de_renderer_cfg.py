@@ -69,6 +69,8 @@ def test_default_cfg_fields_and_supported_output_types():
         RenderBufferKind.DISTANCE_TO_IMAGE_PLANE,
         RenderBufferKind.DISTANCE_TO_CAMERA,
         RenderBufferKind.RGB_HDR,
+        RenderBufferKind.SEMANTIC_SEGMENTATION,
+        RenderBufferKind.INSTANCE_SEGMENTATION,
     }
     assert supported[RenderBufferKind.RGB] == (3, wp.uint8) or (
         supported[RenderBufferKind.RGB].channels == 3 and supported[RenderBufferKind.RGB].dtype is wp.uint8
@@ -85,6 +87,11 @@ def test_default_cfg_fields_and_supported_output_types():
     assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
     assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].channels == 1
     assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].dtype is wp.float32
+    assert supported[RenderBufferKind.SEMANTIC_SEGMENTATION].channels == 4
+    assert supported[RenderBufferKind.SEMANTIC_SEGMENTATION].dtype is wp.uint8
+    assert supported[RenderBufferKind.INSTANCE_SEGMENTATION].channels == 4
+    assert supported[RenderBufferKind.INSTANCE_SEGMENTATION].dtype is wp.uint8
+    assert RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST not in supported
     assert RenderBufferKind.NORMALS not in supported
     assert RenderBufferKind.MOTION_VECTORS not in supported
 
@@ -115,7 +122,7 @@ def test_depth_aliases_validate_config_passes(data_types):
     ("data_types", "unsupported"),
     [
         (["albedo"], ["albedo"]),
-        (["semantic_segmentation"], ["semantic_segmentation"]),
+        (["instance_id_segmentation_fast"], ["instance_id_segmentation_fast"]),
         (["simple_shading_full_mdl"], ["simple_shading_full_mdl"]),
         (["normals"], ["normals"]),
     ],
@@ -152,8 +159,8 @@ def test_presets_albedo_does_not_silently_become_rgb():
         ({"readback_timeout_ticks": 0}, r"readback_timeout_ticks must be a positive integer"),
         ({"readback_timeout_ticks": -1}, r"readback_timeout_ticks must be a positive integer"),
         ({"semantic_filter": "class:*"}, r"semantic_filter"),
-        ({"colorize_semantic_segmentation": False}, r"colorize_semantic_segmentation"),
         ({"semantic_segmentation_mapping": {"class:cube": (1, 2, 3, 4)}}, r"semantic_segmentation_mapping"),
+        ({"colorize_instance_id_segmentation": False}, r"colorize_instance_id_segmentation"),
         ({"cloning_contexts": ("isaaclab_newton.cloner:NewtonReplicateContext",)}, r"cloning_contexts"),
     ],
 )
@@ -234,3 +241,18 @@ def test_new_modules_do_not_import_isaacsim():
                     assert not alias.name.split(".")[0] == "isaacsim", path
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert not node.module.split(".")[0] == "isaacsim", path
+
+def test_segmentation_kinds_validate_and_colorize_off_is_int32():
+    camera = _camera_cfg(data_types=["semantic_segmentation", "instance_segmentation"])
+    camera.validate_config()
+    validate(camera)
+    assert camera.data_types == ["semantic_segmentation", "instance_segmentation"]
+    off = O3DERendererCfg(colorize_semantic_segmentation=False, colorize_instance_segmentation=False)
+    supported = off.supported_output_types()
+    assert supported[RenderBufferKind.SEMANTIC_SEGMENTATION].channels == 1
+    assert supported[RenderBufferKind.SEMANTIC_SEGMENTATION].dtype is wp.int32
+    assert supported[RenderBufferKind.INSTANCE_SEGMENTATION].channels == 1
+    assert supported[RenderBufferKind.INSTANCE_SEGMENTATION].dtype is wp.int32
+    assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
+    assert RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST not in supported
+

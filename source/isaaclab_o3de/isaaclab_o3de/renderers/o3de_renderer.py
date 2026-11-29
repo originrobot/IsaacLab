@@ -38,7 +38,7 @@ Phase 1 contract (do not weaken):
   and must not re-enter ``Tick``. The observation path never calls
   ``request_frame_capture``.
 * Fail-closed: pin mismatch, timeout, host failure, unsupported kinds
-  (including albedo, normals, motion_vectors, and segmentation),
+  (including albedo, normals, motion_vectors, and undeclared AOVs),
   a depth readback that is not 1ch float32 ``R32_FLOAT`` or has an
   unrecognizable / illegal sentinel (NaN, non-finite raw values, invalid
   near/far or clipping behavior), non-zero skew, missing custom-frustum
@@ -182,6 +182,7 @@ ATOM_BASIS_QUAT_XYZW: tuple[float, float, float, float] = (
 
 OFFSCREEN_AOV_COLOR: int = 1
 OFFSCREEN_AOV_DEPTH_LINEAR: int = 2
+OFFSCREEN_AOV_SEGMENTATION_ID: int = 4
 
 _QUAT_NORM_TOL = 1.0e-4
 _SKEW_EPS = 1.0e-6
@@ -194,7 +195,8 @@ _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 _HDR_KINDS = frozenset({"rgb_hdr"})
-_DELIVERED_KINDS = _COLOR_KINDS | _DEPTH_KINDS | _HDR_KINDS
+_SEGMENTATION_KINDS = frozenset({"semantic_segmentation", "instance_segmentation"})
+_DELIVERED_KINDS = _COLOR_KINDS | _DEPTH_KINDS | _HDR_KINDS | _SEGMENTATION_KINDS
 _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
     "rgb",
     "rgba",
@@ -202,6 +204,8 @@ _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
     "distance_to_image_plane",
     "distance_to_camera",
     "rgb_hdr",
+    "semantic_segmentation",
+    "instance_segmentation",
 )
 # Backward-compatible alias used by older tests / comments.
 _PHASE1_KINDS = _DELIVERED_KINDS
@@ -411,6 +415,20 @@ def needs_depth_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
 def needs_hdr_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
     """Return True when any requested kind is the delivered HDR AOV."""
     return any(name in _HDR_KINDS for name in kinds)
+
+
+def needs_segmentation_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
+    """Return True when any requested kind needs the SegmentationId AOV."""
+    return any(name in _SEGMENTATION_KINDS for name in kinds)
+
+
+def _is_r32_uint_format(format_name: str, *, channels: int | None = None, aov: int | None = None) -> bool:
+    token = _normalize_format_token(format_name)
+    if token == "R32UINT" or token.endswith("R32UINT"):
+        return True
+    if aov == OFFSCREEN_AOV_SEGMENTATION_ID and channels in (None, 1) and (not token or "R32UINT" in token):
+        return True
+    return False
 
 
 def _normalize_format_token(format_name: str) -> str:
@@ -976,6 +994,11 @@ class O3DERenderer(BaseRenderer):
         self._prepared_num_envs: int | None = None
         self._scene_binding: Any | None = None
         self._mapping_proof: list[dict[str, Any]] | None = None
+        self._robot_mapping: Any | None = None
+        self._segmentation_tables: dict[str, Any] | None = None
+        self._written_to_instance: dict[int, int] | None = None
+        self._written_to_semantic: dict[int, int] | None = None
+        self._segmentation_camera_info: dict[str, dict[str, Any]] = {}
         self._scene_load_ticks: int = 0
         self._vram_probe: Any | None = None
         self.vram_samples: list[dict[str, Any]] = []
@@ -1242,11 +1265,18 @@ class O3DERenderer(BaseRenderer):
             if not isinstance(slot, dict):
                 slot = {}
                 info[kind] = slot
-            # Phase 1: only the frame pin. Never fabricate idToLabels.
+            # Frame pin only for non-segmentation kinds. Segmentation idToLabels
+            # come from the baked robot-mapping table, never from a fabricated map.
             slot["capture"] = dict(pin)
             if render_data.isolation:
                 slot["isolation"] = dict(render_data.isolation)
-            slot.pop("idToLabels", None)
+            if kind in _SEGMENTATION_KINDS:
+                payload = self._segmentation_camera_info.get(kind)
+                if payload:
+                    for key, value in payload.items():
+                        slot[key] = value
+            else:
+                slot.pop("idToLabels", None)
 
     def _typed(self, render_data: Any) -> O3DERenderData:
         if not isinstance(render_data, O3DERenderData):
@@ -1780,6 +1810,8 @@ class O3DERenderer(BaseRenderer):
             submissions.append(("hdr", OFFSCREEN_AOV_COLOR))
         if needs_depth_aov(data.kinds):
             submissions.append(("depth", OFFSCREEN_AOV_DEPTH_LINEAR))
+        if needs_segmentation_aov(data.kinds):
+            submissions.append(("segmentation", OFFSCREEN_AOV_SEGMENTATION_ID))
         if not submissions:
             self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
         data.filled_env_slices.clear()
@@ -2236,8 +2268,15 @@ class O3DERenderer(BaseRenderer):
         is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
             format_name, channels=channels_i, aov=aov
         )
+        is_seg = (
+            getattr(data, "active_submit", None) == "segmentation"
+            or aov == OFFSCREEN_AOV_SEGMENTATION_ID
+            or _is_r32_uint_format(format_name, channels=channels_i, aov=aov)
+        )
         if is_hdr:
             return self._copy_staging_hdr(data, copied)
+        if is_seg:
+            return self._copy_staging_segmentation(data, copied)
         if is_depth or (needs_depth_aov(data.kinds) and not needs_color_aov(data.kinds) and aov != OFFSCREEN_AOV_COLOR):
             return self._copy_staging_depth(data, copied)
         return self._copy_staging_color(data, copied)
@@ -2379,6 +2418,117 @@ class O3DERenderer(BaseRenderer):
         copied["_cpu_depth"] = plane
         return copied
 
+    def bind_robot_mapping(self, mapping: Any) -> None:
+        """Attach the baked-label RobotMapping used to join Native object ids."""
+        self._robot_mapping = mapping
+        self._segmentation_tables = None
+        self._written_to_instance = None
+        self._written_to_semantic = None
+        self._segmentation_camera_info = {}
+
+    def _ensure_segmentation_maps(self, data: O3DERenderData) -> None:
+        """Build written_id maps from the live Native table and a bound RobotMapping."""
+        if (
+            self._written_to_instance is not None
+            and self._written_to_semantic is not None
+            and self._segmentation_tables is not None
+        ):
+            return
+        if self._robot_mapping is None:
+            self._fail(
+                "semantic/instance segmentation was requested but no RobotMapping is bound; "
+                "labels come from isaaclab_o3de robot mapping, not UsdSemantics.LabelsAPI. "
+                "Call bind_robot_mapping() or prepare a mapped scene that provides one."
+            )
+        ctx = self._ensure_context()
+        native = ctx.native_module() if hasattr(ctx, "native_module") else None
+        if native is None or not hasattr(native, "get_segmentation_id_table"):
+            self._fail("Native Host is missing get_segmentation_id_table; refusing to invent object ids")
+        try:
+            raw_table = native.get_segmentation_id_table()
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"get_segmentation_id_table failed: {type(exc).__name__}: {exc}")
+        if isinstance(raw_table, (bytes, bytearray)):
+            raw_table = raw_table.decode("utf-8")
+        if isinstance(raw_table, str):
+            import json
+
+            table = json.loads(raw_table)
+        elif isinstance(raw_table, dict):
+            table = raw_table
+        else:
+            self._fail(f"get_segmentation_id_table returned unsupported type {type(raw_table)!r}")
+        from isaaclab_o3de.scene_import.segmentation_labels import (
+            bake_segmentation_tables,
+            build_camera_info,
+            written_id_maps_from_native_table,
+        )
+
+        baked = bake_segmentation_tables(self._robot_mapping, num_envs=int(data.instance_count or 1))
+        written_to_instance, written_to_semantic, _joins = written_id_maps_from_native_table(table, baked)
+        self._segmentation_tables = baked
+        self._written_to_instance = written_to_instance
+        self._written_to_semantic = written_to_semantic
+        self._segmentation_camera_info = {
+            "semantic_segmentation": build_camera_info(
+                baked, "semantic_segmentation", colorize=bool(self.cfg.colorize_semantic_segmentation)
+            ),
+            "instance_segmentation": build_camera_info(
+                baked, "instance_segmentation", colorize=bool(self.cfg.colorize_instance_segmentation)
+            ),
+        }
+
+    def _copy_staging_segmentation(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
+        raw = copied["data"]
+        width = int(copied.get("width") or data.width)
+        height = int(copied.get("height") or data.height)
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        aov = int(copied.get("aov") or 0)
+        sample_count = copied.get("sample_count") or copied.get("sampleCount")
+        is_resolve = copied.get("is_resolve_pass")
+        if is_resolve not in (None, False, 0):
+            self._fail(
+                f"IdOutput readback must not use a resolve pass (A.17); is_resolve_pass={is_resolve!r}"
+            )
+        if sample_count not in (None, 1, 1.0):
+            self._fail(
+                f"IdOutput sample_count must be 1 (A.17 forbids MSAA source / average resolve), got {sample_count}"
+            )
+        if format_name and not _is_r32_uint_format(format_name, channels=1, aov=aov):
+            self._fail(f"IdOutput requires R32_UINT, got format={format_name!r}; fail-closed")
+        if width != data.width or height != data.height:
+            self._fail(
+                f"IdOutput size {width}x{height} does not match offscreen view {data.width}x{data.height}"
+            )
+        import numpy as np
+        from isaaclab_o3de.scene_import.segmentation_labels import colorize_id_image, remap_object_ids
+
+        expected = int(width) * int(height) * 4
+        if len(raw) < expected:
+            self._fail(
+                f"IdOutput byte count {len(raw)} is smaller than {width}x{height} R32_UINT ({expected})"
+            )
+        written = np.frombuffer(raw[:expected], dtype=np.uint32).reshape(height, width)
+        self._ensure_segmentation_maps(data)
+        assert self._written_to_instance is not None and self._written_to_semantic is not None
+        if "instance_segmentation" in data.kinds:
+            inst = remap_object_ids(written, self._written_to_instance)
+            if self.cfg.colorize_instance_segmentation:
+                image = colorize_id_image(inst)
+            else:
+                image = np.ascontiguousarray(inst.reshape(height, width, 1))
+            self._write_env_staging_slice(data, "instance_segmentation", image)
+        if "semantic_segmentation" in data.kinds:
+            sem = remap_object_ids(written, self._written_to_semantic)
+            if self.cfg.colorize_semantic_segmentation:
+                image = colorize_id_image(sem)
+            else:
+                image = np.ascontiguousarray(sem.reshape(height, width, 1))
+            self._write_env_staging_slice(data, "semantic_segmentation", image)
+        copied = dict(copied)
+        copied["_cpu_segmentation_written"] = written
+        return copied
+
     def _verify_descriptor(self, data: O3DERenderData, copied: dict[str, Any]) -> None:
         width = int(copied.get("width") or 0)
         height = int(copied.get("height") or 0)
@@ -2391,6 +2541,24 @@ class O3DERenderer(BaseRenderer):
         aov = int(copied.get("aov") or 0)
         channels = copied.get("channels")
         channels_i = int(channels) if channels is not None else None
+        is_seg = (
+            getattr(data, "active_submit", None) == "segmentation"
+            or aov == OFFSCREEN_AOV_SEGMENTATION_ID
+            or _is_r32_uint_format(format_name, channels=channels_i, aov=aov)
+            or "_cpu_segmentation_written" in copied
+        )
+        if is_seg:
+            if format_name and not _is_r32_uint_format(format_name, channels=channels_i, aov=aov):
+                self._fail(f"IdOutput requires R32_UINT, got format={format_name!r}; fail-closed")
+            sample_count = copied.get("sample_count") or copied.get("sampleCount")
+            if sample_count not in (None, 1, 1.0):
+                self._fail(
+                    f"IdOutput sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+                )
+            is_resolve = copied.get("is_resolve_pass")
+            if is_resolve not in (None, False, 0):
+                self._fail(f"IdOutput must not use a resolve pass (A.17); is_resolve_pass={is_resolve!r}")
+            return
         if getattr(data, "active_submit", None) == "hdr" or is_hdr_r16g16b16a16_float(format_name) or "_cpu_rgb_hdr" in copied:
             if not is_hdr_r16g16b16a16_float(format_name) and not format_name:
                 self._fail("rgb_hdr readback descriptor is missing a format; fail-closed")
@@ -2583,4 +2751,9 @@ class O3DERenderer(BaseRenderer):
             self._lease = None
         self._scene_binding = None
         self._mapping_proof = None
+        self._robot_mapping = None
+        self._segmentation_tables = None
+        self._written_to_instance = None
+        self._written_to_semantic = None
+        self._segmentation_camera_info = {}
         self._closed = True
