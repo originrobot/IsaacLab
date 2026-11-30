@@ -796,6 +796,7 @@ class O3DERenderData:
     provisional_frame_id: int | None = None
     completed_pin: dict[str, Any] | None = None
     staging_by_kind: dict[str, np.ndarray] = field(default_factory=dict)
+    device_staging_by_kind: dict[str, Any] = field(default_factory=dict)
     last_pose_info: list[dict[str, Any] | None] = field(default_factory=list)
     last_proj_info: list[dict[str, Any] | None] = field(default_factory=list)
     discarded_capture_ids: set[int] = field(default_factory=set)
@@ -1071,6 +1072,273 @@ class O3DERenderer(BaseRenderer):
             f"Native Host API {name!r} is missing; O3DERenderer cannot silently skip this call"
         )
         raise AssertionError("unreachable")
+
+    def _experimental_dx12_cuda(self) -> bool:
+        return bool(getattr(self.cfg, "experimental_nvidia_dx12_cuda", False))
+
+    def _release_shared_export(self, capture_id: int | None) -> None:
+        if capture_id is None:
+            return
+        if not self._host_has("release_offscreen_shared_export"):
+            return
+        try:
+            self._host_call("release_offscreen_shared_export", int(capture_id))
+        except Exception:  # noqa: BLE001
+            return
+
+    def _write_env_device_staging_slice(self, data: O3DERenderData, kind: str, image: Any) -> None:
+        import torch
+
+        instance_count = int(data.instance_count or 1)
+        env_idx = int(data.staging_env_idx)
+        if env_idx < 0 or env_idx >= instance_count:
+            self._fail(f"staging env_idx={env_idx} is outside instance_count={instance_count}")
+        if not torch.is_tensor(image):
+            self._fail(f"experimental device staging for kind {kind!r} requires a torch CUDA tensor")
+        tensor = image.contiguous()
+        if tensor.ndim == 2:
+            tensor = tensor.unsqueeze(-1)
+        if tensor.ndim != 3:
+            self._fail(f"device staging for kind {kind!r} must be HWC, got {tuple(tensor.shape)}")
+        height, width, channels = (int(dim) for dim in tensor.shape)
+        if height != data.height or width != data.width:
+            self._fail(
+                f"device staging size {width}x{height} does not match offscreen view "
+                f"{data.width}x{data.height} for kind {kind!r}"
+            )
+        existing = data.device_staging_by_kind.get(kind)
+        if existing is None:
+            existing = torch.empty(
+                (instance_count, height, width, channels),
+                dtype=tensor.dtype,
+                device=tensor.device,
+            )
+            existing.zero_()
+            data.device_staging_by_kind[kind] = existing
+        expected = (instance_count, height, width, channels)
+        if tuple(existing.shape) != expected:
+            self._fail(
+                f"device staging buffer shape {tuple(existing.shape)} does not match "
+                f"{expected} for kind {kind!r}"
+            )
+        existing[env_idx].copy_(tensor)
+
+    def _import_shared_export_staging(
+        self, capture_id: int, data: O3DERenderData, info: dict[str, Any]
+    ) -> dict[str, Any]:
+        from isaaclab_o3de.renderers.dx12_cuda_import import CudaDriverError, import_shared_export
+
+        imported = None
+        cloned = None
+        try:
+            imported = import_shared_export(info)
+            cloned = imported.as_torch_tensor()
+        except Exception as exc:  # noqa: BLE001
+            if imported is not None:
+                try:
+                    imported.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._release_shared_export(capture_id)
+            self._fail(
+                "experimental_nvidia_dx12_cuda import failed; refusing to fall back to CPU readback: "
+                f"{type(exc).__name__}: {exc}"
+            )
+        if imported is not None:
+            try:
+                imported.close()
+            except Exception:  # noqa: BLE001
+                pass
+        self._release_shared_export(capture_id)
+        copied = dict(info)
+        copied["_device_tensor"] = cloned
+        return self._device_staging_from_tensor(data, copied)
+
+    def _device_staging_from_tensor(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
+        import torch
+
+        tensor = copied.get("_device_tensor")
+        if not torch.is_tensor(tensor):
+            self._fail("experimental shared export did not produce a CUDA tensor; fail-closed")
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        aov = int(copied.get("aov") or 0)
+        channels_i = copied.get("channels")
+        channels_i = int(channels_i) if channels_i is not None else None
+        is_hdr = getattr(data, "active_submit", None) == "hdr" or is_hdr_r16g16b16a16_float(format_name)
+        is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
+            format_name, channels=channels_i, aov=aov
+        )
+        is_seg = (
+            getattr(data, "active_submit", None) == "segmentation"
+            or aov == OFFSCREEN_AOV_SEGMENTATION_ID
+            or _is_r32_uint_format(format_name, channels=channels_i, aov=aov)
+        )
+        if is_hdr:
+            if not is_hdr_r16g16b16a16_float(format_name):
+                self._fail(
+                    "rgb_hdr requires R16G16B16A16_FLOAT DisplayMapperPass.Input, "
+                    f"got format={format_name!r}; refusing to fall back to LDR rgb"
+                )
+            rgb = tensor
+            if rgb.ndim == 3 and rgb.shape[-1] >= 3:
+                rgb = rgb[..., :3].contiguous()
+            else:
+                self._fail(f"rgb_hdr device tensor has unexpected shape {tuple(rgb.shape)}")
+            if "rgb_hdr" in data.kinds:
+                self._write_env_device_staging_slice(data, "rgb_hdr", rgb)
+            copied["_device_rgb_hdr"] = True
+            return copied
+        if is_seg:
+            return self._device_staging_segmentation(data, copied, tensor, format_name, aov)
+        if is_depth:
+            return self._device_staging_depth(data, copied, tensor, format_name, aov, channels_i)
+        rgba = tensor
+        if rgba.ndim != 3 or int(rgba.shape[-1]) < 3:
+            self._fail(f"Color AOV device tensor must be HWC with >=3 channels, got {tuple(rgba.shape)}")
+        if int(rgba.shape[-1]) == 3:
+            alpha = torch.full((*rgba.shape[:2], 1), 255, dtype=rgba.dtype, device=rgba.device)
+            rgba = torch.cat([rgba, alpha], dim=-1)
+        elif int(rgba.shape[-1]) > 4:
+            rgba = rgba[..., :4].contiguous()
+        if "rgba" in data.kinds:
+            self._write_env_device_staging_slice(data, "rgba", rgba)
+        if "rgb" in data.kinds:
+            self._write_env_device_staging_slice(data, "rgb", rgba[..., :3].contiguous())
+        copied["_device_rgba"] = True
+        return copied
+
+    def _device_staging_depth(
+        self,
+        data: O3DERenderData,
+        copied: dict[str, Any],
+        tensor: Any,
+        format_name: str,
+        aov: int,
+        channels_i: int | None,
+    ) -> dict[str, Any]:
+        import torch
+
+        if channels_i not in (None, 1):
+            self._fail(f"DepthLinear must be 1ch float32, got channels={channels_i}; fail-closed")
+        if format_name and not _is_r32_float_format(format_name, channels=channels_i, aov=aov):
+            self._fail(f"unexpected DepthLinear format {format_name!r}; fail-closed")
+        linear = tensor
+        if linear.ndim == 3 and int(linear.shape[-1]) == 1:
+            linear = linear[..., 0]
+        if linear.ndim != 2 or linear.dtype != torch.float32:
+            self._fail(
+                f"DepthLinear device tensor must be HxW float32, got shape={tuple(linear.shape)} dtype={linear.dtype}"
+            )
+        if not torch.isfinite(linear).all():
+            self._fail("raw DepthLinear contains a non-finite value; refusing to fill zeros")
+        near_z, far_z = data.clipping_range
+        behavior = str(self.cfg.depth_clipping_behavior)
+        if behavior not in ("none", "zero", "max"):
+            self._fail(f"invalid depth_clipping_behavior={behavior!r}")
+        if not (near_z > 0.0 and far_z > near_z):
+            self._fail(f"invalid clipping_range=({near_z}, {far_z}); fail-closed")
+        miss = linear >= (float(far_z) - float(_DEPTH_MISS_EPS))
+        if behavior == "none":
+            converted = torch.where(miss, torch.full_like(linear, float("inf")), linear)
+        elif behavior == "zero":
+            converted = torch.where(miss, torch.zeros_like(linear), linear)
+        else:
+            converted = torch.where(miss, torch.full_like(linear, float(far_z)), linear)
+        height, width = int(converted.shape[0]), int(converted.shape[1])
+        plane = converted.reshape(height, width, 1).contiguous()
+        for kind in data.kinds:
+            if kind in _IMAGE_PLANE_KINDS:
+                self._write_env_device_staging_slice(data, kind, plane)
+        if "distance_to_camera" in data.kinds:
+            env_idx = int(data.staging_env_idx)
+            frozen = None
+            if data.frozen_intrinsics is not None and 0 <= env_idx < len(data.frozen_intrinsics):
+                frozen = data.frozen_intrinsics[env_idx]
+            if frozen is None:
+                self._fail(
+                    "distance_to_camera requires frozen pinhole intrinsics "
+                    f"for env_idx={env_idx}; refusing to guess fx/fy/cx/cy"
+                )
+            fx, fy, cx, cy = (float(value) for value in frozen)
+            u = torch.arange(width, dtype=torch.float32, device=linear.device)
+            v = torch.arange(height, dtype=torch.float32, device=linear.device)
+            x = (u.unsqueeze(0) + 0.5 - cx) / fx
+            y = (v.unsqueeze(1) + 0.5 - cy) / fy
+            scale = torch.sqrt(1.0 + x * x + y * y)
+            radial = converted * scale
+            far_miss = linear >= (float(far_z) - float(_DEPTH_MISS_EPS))
+            radial = torch.where(far_miss, converted, radial)
+            too_far = radial > float(far_z)
+            radial = torch.where(too_far, torch.full_like(radial, float("inf")), radial)
+            if behavior == "zero":
+                radial = torch.where(torch.isinf(radial), torch.zeros_like(radial), radial)
+            elif behavior == "max":
+                radial = torch.where(torch.isinf(radial), torch.full_like(radial, float(far_z)), radial)
+            self._write_env_device_staging_slice(
+                data, "distance_to_camera", radial.reshape(height, width, 1).contiguous()
+            )
+        copied["_device_depth"] = True
+        return copied
+
+    def _device_staging_segmentation(
+        self,
+        data: O3DERenderData,
+        copied: dict[str, Any],
+        tensor: Any,
+        format_name: str,
+        aov: int,
+    ) -> dict[str, Any]:
+        import torch
+
+        sample_count = copied.get("sample_count") or copied.get("sampleCount")
+        is_resolve = copied.get("is_resolve_pass")
+        if is_resolve not in (None, False, 0):
+            self._fail(f"IdOutput must not use a resolve pass (A.17); is_resolve_pass={is_resolve!r}")
+        if sample_count not in (None, 1, 1.0):
+            self._fail(f"IdOutput sample_count must be 1 (A.17), got {sample_count}")
+        if format_name and not _is_r32_uint_format(format_name, channels=1, aov=aov):
+            self._fail(f"IdOutput requires R32_UINT, got format={format_name!r}; fail-closed")
+        written = tensor
+        if written.ndim == 3 and int(written.shape[-1]) == 1:
+            written = written[..., 0]
+        if written.ndim != 2:
+            self._fail(f"IdOutput device tensor must be HxW, got {tuple(written.shape)}")
+        if self.cfg.colorize_semantic_segmentation or self.cfg.colorize_instance_segmentation:
+            self._fail(
+                "experimental_nvidia_dx12_cuda does not implement GPU colorize for segmentation; "
+                "fail-closed rather than bounce the id buffer through CPU colorize"
+            )
+        self._ensure_segmentation_maps(data)
+        assert self._written_to_instance is not None and self._written_to_semantic is not None
+        height, width = int(written.shape[0]), int(written.shape[1])
+        if "instance_segmentation" in data.kinds:
+            inst = self._remap_ids_torch(written, self._written_to_instance)
+            self._write_env_device_staging_slice(data, "instance_segmentation", inst.reshape(height, width, 1))
+        if "semantic_segmentation" in data.kinds:
+            sem = self._remap_ids_torch(written, self._written_to_semantic)
+            self._write_env_device_staging_slice(data, "semantic_segmentation", sem.reshape(height, width, 1))
+        copied["_device_segmentation_written"] = True
+        return copied
+
+    def _remap_ids_torch(self, written: Any, mapping: dict[Any, Any]) -> Any:
+        import torch
+
+        if written.dtype not in (torch.int32, torch.int64, torch.uint32):
+            written = written.to(torch.int32)
+        if not mapping:
+            return torch.zeros_like(written)
+        keys = [int(key) for key in mapping.keys()]
+        vals = [int(mapping[key]) for key in mapping.keys()]
+        max_id = max(keys)
+        lut = torch.zeros(max_id + 1, dtype=written.dtype, device=written.device)
+        lut[torch.tensor(keys, device=written.device, dtype=torch.int64)] = torch.tensor(
+            vals, device=written.device, dtype=written.dtype
+        )
+        clamped = written.long()
+        valid = (clamped >= 0) & (clamped < lut.numel())
+        out = torch.zeros_like(written)
+        out = torch.where(valid, lut[clamped.clamp(min=0)], out)
+        return out
 
     def set_vram_probe(self, probe: Any) -> None:
         """Inject a VRAM usage probe for tests (appendix A.18).
@@ -1771,6 +2039,7 @@ class O3DERenderer(BaseRenderer):
         data.pending_pin = _pin_values(pin)
         data.completed_pin = None
         data.staging_by_kind.clear()
+        data.device_staging_by_kind.clear()
         self._bind_capture_info(data, camera_data, data.pending_pin)
 
     def render(self, render_data: Any) -> None:
@@ -1816,6 +2085,7 @@ class O3DERenderer(BaseRenderer):
             self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
         data.filled_env_slices.clear()
         data.staging_by_kind.clear()
+        data.device_staging_by_kind.clear()
         data.pending_capture_ledgers.clear()
         data.last_frame_ledger = None
         view_id = int(data.view_ids[0])
@@ -1924,6 +2194,19 @@ class O3DERenderer(BaseRenderer):
             extra["slot_name"] = self._inject_slot_name
         if self._inject_pass_hierarchy is not None:
             extra["pass_hierarchy"] = list(self._inject_pass_hierarchy)
+        if self._experimental_dx12_cuda():
+            name = "submit_offscreen_shared_export"
+            if not self._host_has(name):
+                self._fail(
+                    "experimental_nvidia_dx12_cuda=True but Native Host API "
+                    "'submit_offscreen_shared_export' is missing; refusing to fall back to CPU readback"
+                )
+            try:
+                return int(self._host_call(name, int(view_id), int(aov), pin, **extra))
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"{name} failed: {type(exc).__name__}: {exc}")
         for name in ("submit", "submit_offscreen_readback"):
             if not self._host_has(name):
                 continue
@@ -1973,7 +2256,7 @@ class O3DERenderer(BaseRenderer):
             self.render(item)
             # render() leaves pending_capture_id set until read_output(); completion
             # is the per-camera completed_pin plus staging, not a cleared pending id.
-            if item.completed_pin is None or not item.staging_by_kind:
+            if item.completed_pin is None or not (item.staging_by_kind or item.device_staging_by_kind):
                 self._fail(
                     "render_batch: a camera did not complete its frame pin / staging; "
                     "refusing to claim the batch is complete"
@@ -1998,6 +2281,10 @@ class O3DERenderer(BaseRenderer):
         if data.output_data:
             for kind, buf in data.output_data.items():
                 outputs[kind] = np.array(_as_numpy(buf), copy=True)
+        device_staging = {
+            kind: (id(buf), tuple(buf.shape), str(buf.dtype), str(getattr(buf, "device", "")))
+            for kind, buf in data.device_staging_by_kind.items()
+        }
         return {
             "view_ids": list(data.view_ids),
             "width": int(data.width),
@@ -2006,6 +2293,7 @@ class O3DERenderer(BaseRenderer):
             "completed_pin": None if data.completed_pin is None else dict(data.completed_pin),
             "pending_capture_id": data.pending_capture_id,
             "staging": staging,
+            "device_staging": device_staging,
             "outputs": outputs,
         }
 
@@ -2040,6 +2328,19 @@ class O3DERenderer(BaseRenderer):
             current = data.staging_by_kind.get(kind)
             if current is None or id(current) != buf_id or not np.array_equal(current, buf_copy, equal_nan=True):
                 self._fail(f"render_batch overwrote another camera's staging buffer for kind {kind!r}")
+        snap_device = snapshot.get("device_staging") or {}
+        if set(data.device_staging_by_kind) != set(snap_device):
+            self._fail("render_batch mutated another camera's device staging kind set")
+        for kind, (buf_id, shape, dtype, device) in snap_device.items():
+            current = data.device_staging_by_kind.get(kind)
+            if (
+                current is None
+                or id(current) != buf_id
+                or tuple(current.shape) != tuple(shape)
+                or str(current.dtype) != dtype
+                or str(getattr(current, "device", "")) != device
+            ):
+                self._fail(f"render_batch overwrote another camera's device staging for kind {kind!r}")
         if data.output_data:
             for kind, buf_copy in snapshot["outputs"].items():
                 current = np.array(_as_numpy(data.output_data[kind]), copy=False)
@@ -2071,7 +2372,7 @@ class O3DERenderer(BaseRenderer):
         view_ids = [int(item.view_ids[0]) for item in items]
         if len(set(view_ids)) != len(view_ids):
             self._fail(f"render_batch cameras share view_id values {view_ids}")
-        buffers = [buf for item in items for buf in item.staging_by_kind.values()]
+        buffers = [buf for item in items for buf in list(item.staging_by_kind.values()) + list(item.device_staging_by_kind.values())]
         if len({id(buf) for buf in buffers}) != len(buffers):
             self._fail("render_batch cameras share a staging buffer object")
 
@@ -2145,6 +2446,22 @@ class O3DERenderer(BaseRenderer):
         )
 
     def _poll_capture(self, capture_id: int) -> dict[str, Any] | None:
+        if self._experimental_dx12_cuda():
+            name = "poll_offscreen_shared_export"
+            if not self._host_has(name):
+                self._fail(
+                    "experimental_nvidia_dx12_cuda=True but Native Host API "
+                    "'poll_offscreen_shared_export' is missing; refusing to fall back to CPU readback"
+                )
+            try:
+                info = self._host_call(name, int(capture_id))
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"{name} failed: {type(exc).__name__}: {exc}")
+            if isinstance(info, dict) and str(info.get("state") or "").lower() == "pending":
+                return None
+            return info
         for name in ("poll", "poll_offscreen_readback"):
             if not self._host_has(name):
                 continue
@@ -2197,7 +2514,10 @@ class O3DERenderer(BaseRenderer):
                 f"frame pin mismatch: prepared {expected} vs readback {returned_pin}; fail-closed"
             )
         cpu_t0 = time.perf_counter()
-        copied = self._copy_staging(capture_id, data)
+        if self._experimental_dx12_cuda():
+            copied = self._import_shared_export_staging(capture_id, data, info)
+        else:
+            copied = self._copy_staging(capture_id, data)
         cpu_copy_wall_s = time.perf_counter() - cpu_t0
         self._verify_descriptor(data, copied)
         data.completed_pin = dict(expected)
@@ -2603,7 +2923,7 @@ class O3DERenderer(BaseRenderer):
                 sticky=False,
             )
         data = self._typed(render_data)
-        if data.completed_pin is None or not data.staging_by_kind:
+        if data.completed_pin is None or not (data.staging_by_kind or data.device_staging_by_kind):
             # Not a sticky host failure: a later prepare_capture / render may still proceed
             # (needed after reset discards a pending capture).
             self._fail(
@@ -2632,6 +2952,7 @@ class O3DERenderer(BaseRenderer):
         data.pending_pin = None
         data.pending_capture_id = None
         data.staging_by_kind.clear()
+        data.device_staging_by_kind.clear()
         data.completed_pin = None
 
     def _finalize_timing_ledger(self, data: O3DERenderData, *, device_copy_wall_s: float) -> None:
@@ -2647,16 +2968,56 @@ class O3DERenderer(BaseRenderer):
             height=int(data.height),
             device=device,
         )
+        if self._experimental_dx12_cuda():
+            ledger = dict(ledger)
+            ledger["experimental_nvidia_dx12_cuda"] = True
+            ledger["image_path"] = "dx12_cuda_shared_import"
+            ledger["zero_copy"] = False
+            ledger["frame_transport"] = "cpu_readback"
+            notes = list(ledger.get("notes") or [])
+            notes.append(
+                "experimental_nvidia_dx12_cuda used DX12 shared-handle CUDA import; "
+                "this is not attachment-resident zero-copy and does not close A.11."
+            )
+            ledger["notes"] = notes
         data.last_frame_ledger = ledger
         self.last_frame_ledger = ledger
         self.timing_ledgers.append(ledger)
         data.pending_capture_ledgers.clear()
 
     def _copy_staging_to_device(self, data: O3DERenderData) -> None:
-        """Explicit CPU staging -> camera buffer copy onto ``spec.device``. Never zero-copy."""
+        """Copy renderer staging onto ``spec.device``. Never claims zero-copy.
+
+        The default path is CPU staging -> destination. The experimental DX12-CUDA
+        path copies a CUDA staging tensor to the destination and must not bounce
+        through a CPU pixel buffer while claiming that path succeeded.
+        """
         import torch
 
         device = str(getattr(data.spec, "device", "cpu"))
+        if data.device_staging_by_kind:
+            if data.staging_by_kind:
+                self._fail(
+                    "experimental device staging and CPU staging are both populated; "
+                    "refusing to mix paths"
+                )
+            for kind, src in data.device_staging_by_kind.items():
+                dest = data.output_data[kind]
+                torch_dest = dest.torch if hasattr(dest, "torch") else dest
+                if tuple(torch_dest.shape) != tuple(src.shape):
+                    self._fail(
+                        f"output buffer shape {tuple(torch_dest.shape)} does not match "
+                        f"device staging {tuple(src.shape)} for kind {kind!r}"
+                    )
+                torch_dest.copy_(src.to(device=torch_dest.device, dtype=torch_dest.dtype))
+                logger.debug(
+                    "O3DERenderer copied kind=%s from DX12-CUDA device staging to spec.device=%s "
+                    "shape=%s (experimental_nvidia_dx12_cuda; not zero-copy)",
+                    kind,
+                    device,
+                    tuple(src.shape),
+                )
+            return
         for kind, cpu in data.staging_by_kind.items():
             dest = data.output_data[kind]
             cpu_tensor = torch.from_numpy(np.ascontiguousarray(cpu).copy())
@@ -2696,6 +3057,7 @@ class O3DERenderer(BaseRenderer):
         data.pending_capture_id = None
         data.completed_pin = None
         data.staging_by_kind.clear()
+        data.device_staging_by_kind.clear()
         data.pending_capture_ledgers.clear()
         data.filled_env_slices.clear()
         data.staging_env_idx = 0
@@ -2727,6 +3089,7 @@ class O3DERenderer(BaseRenderer):
         data.pending_capture_id = None
         data.completed_pin = None
         data.staging_by_kind.clear()
+        data.device_staging_by_kind.clear()
         data.pending_capture_ledgers.clear()
         data.output_data = None
         data.cleaned = True

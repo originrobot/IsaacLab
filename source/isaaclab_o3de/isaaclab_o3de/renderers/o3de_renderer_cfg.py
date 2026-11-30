@@ -197,7 +197,16 @@ class O3DERendererCfg(RendererCfg):
     """Timeouts, format mismatches, and host faults must raise. This cannot be disabled."""
 
     frame_transport: Literal["cpu_readback"] = "cpu_readback"
-    """Only CPU readback is supported. R17 does not add a zero-copy transport."""
+    """Only CPU readback is supported. This field is not extended with zero_copy."""
+
+    experimental_nvidia_dx12_cuda: bool = False
+    """Independent non-default NVIDIA DX12 shared-handle CUDA import switch.
+
+    Default is False. Enabling this does not change ``frame_transport``, does
+    not deliver attachment-resident zero-copy, and does not close appendix A.11.
+    The experimental path must fail-closed rather than silently fall back to
+    CPU pixels while claiming success.
+    """
 
     max_vram_mb: int = 16384
     """Appendix A.18 VRAM / resource cap in mebibytes.
