@@ -748,6 +748,48 @@ class O3DENativeContext:
             loader=lambda: self.native_module().load_mapped_scene(text),
         )
 
+    def get_mapped_materials(self) -> dict:
+        """Return parsed material property readback for the loaded mapped scene.
+
+        Raises RuntimeError when the host is not open or no mapped scene is
+        loaded. Never returns an empty dict as success. Does not open a Host.
+        """
+        import json as _json
+
+        if self._state == ContextState.FAILED:
+            self._raise_failed()
+        if self._state in (ContextState.UNINITIALIZED, ContextState.CLOSING, ContextState.CLOSED) or not self.is_open():
+            raise RuntimeError("NativeHost is not open.")
+        if self._state == ContextState.OPEN_IDLE or self._scene_descriptor_kind is None:
+            raise RuntimeError("No native mapped scene is loaded.")
+        self._require_live(allow_pending=True)
+        try:
+            raw = self.native_module().get_mapped_materials()
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"get_mapped_materials failed: {type(exc).__name__}: {exc}")
+        if raw is None:
+            self._fail("get_mapped_materials returned empty success; refusing to treat an empty object as loaded")
+        if isinstance(raw, (bytes, bytearray)):
+            text = raw.decode("utf-8")
+        elif isinstance(raw, str):
+            text = raw
+        elif isinstance(raw, dict):
+            if not raw:
+                self._fail("get_mapped_materials returned an empty dict; refusing to treat it as success")
+            return raw
+        else:
+            self._fail(f"get_mapped_materials returned unexpected type {type(raw).__name__}")
+        if not text.strip() or text.strip() == "{}":
+            self._fail("get_mapped_materials returned empty JSON; refusing to treat an empty object as success")
+        try:
+            data = _json.loads(text)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"get_mapped_materials returned invalid JSON: {exc}")
+        if not isinstance(data, dict) or not data:
+            self._fail("get_mapped_materials returned empty JSON; refusing to treat an empty object as success")
+        return data
+
+
     def create_offscreen_view(self, view_id: int, width: int, height: int, pipeline_template: str | None = None) -> None:
         self._require_live()
         try:
