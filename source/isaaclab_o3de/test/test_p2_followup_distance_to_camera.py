@@ -3,10 +3,13 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Phase 2 follow-up kitless tests for the candidate A.2 distance_to_camera formula.
+"""Phase 2 follow-up kitless tests for the delivered A.2 distance_to_camera formula.
 
-These tests cover the conversion helpers and the post-Host declaration
-in ``supported_output_types()``. They do not open a real Native Host.
+These tests cover the conversion helpers and the declaration already
+present in ``supported_output_types()``. They do not open a real Native Host.
+Cloud unconditionally accepted ``distance_to_camera`` on 2026-11-30 against
+the existing e2e5 official read_output evidence; this wording update is not
+a new close.
 """
 
 from __future__ import annotations

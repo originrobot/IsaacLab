@@ -685,9 +685,12 @@ def distance_to_camera_ray_scale(
         y = (v + 0.5 - cy) / fy
         scale = sqrt(1 + x^2 + y^2)
 
-    This helper does not declare ``distance_to_camera``; appendix A.2 stays
-    undeclared until a real Atom ``DepthLinear`` measurement closes the
-    formula. Invalid size or intrinsics are fail-closed.
+    This helper only builds the per-pixel scale; declaration of
+    ``distance_to_camera`` lives in ``O3DERendererCfg.supported_output_types``.
+    Appendix A.2 / ``distance_to_camera`` is already on the support surface
+    and was unconditionally accepted by Cloud on 2026-11-30 against the
+    existing e2e5 official read_output evidence (this wording update is
+    not a new close). Invalid size or intrinsics are fail-closed.
     """
     if width <= 0 or height <= 0:
         raise O3DERendererError(f"invalid distance_to_camera size {width}x{height}; fail-closed")
@@ -740,9 +743,11 @@ def apply_distance_to_camera(
     Isaac RTX ``clamp_depth_to_inf_wp``). If ``behavior != "none"``, those
     ``+inf`` values are replaced with ``0.0`` or ``far``.
 
-    This function is the candidate A.2 conversion. It must not be wired
-    into ``supported_output_types()`` until a real Host measurement closes
-    the formula. It never silently fills zeros on illegal input.
+    This function is the A.2 conversion used by the delivered
+    ``distance_to_camera`` path. Cloud unconditionally accepted that kind
+    on 2026-11-30 against the existing e2e5 official read_output evidence
+    (this wording update is not a new close). It never silently fills
+    zeros on illegal input.
     """
     plane = apply_depth_clipping_behavior(
         depth_linear,

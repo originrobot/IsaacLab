@@ -242,9 +242,10 @@ class O3DERendererCfg(RendererCfg):
         ``distance_to_image_plane`` (same buffer, two aliases; 1ch float32).
         R16 adds ``rgb_hdr`` (3ch float32, pre-tonemap DisplayMapper Input).
         Phase 2 follow-up adds ``distance_to_camera`` (1ch float32) after the
-        Atom pixel formula closed (appendix A.2). That alias remains
-        conditionally closed; it is not removed and is not claimed as an
-        unconditional close. R18 adds ``semantic_segmentation`` and
+        Atom pixel formula closed (appendix A.2). That alias is on the
+        support surface and was unconditionally accepted by Cloud on
+        2026-11-30 against the existing e2e5 official read_output evidence;
+        this wording update is not a new close. R18 adds ``semantic_segmentation`` and
         ``instance_segmentation`` (colorize on: 4ch uint8; off: 1ch int32).
         ``albedo``, ``normals``, ``motion_vectors``,
         ``instance_id_segmentation_fast``, and other undeclared AOVs must not
