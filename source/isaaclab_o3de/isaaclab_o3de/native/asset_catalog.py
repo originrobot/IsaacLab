@@ -171,7 +171,7 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
     paths=list(provider.backend.transform_paths)
     if not paths or len(paths)!=len(set(paths)):raise MappingError("nonempty unique provider layout required")
     resolutions={p:resolve_published_body_source(plan,p) for p in paths}
-    sources={r.source_path for r in resolutions.values()};catalog=catalog or AssetCatalog(project);cache=UsdGeom.XformCache();bound={};objects=[];proof=[]
+    sources={r.source_path for r in resolutions.values()};catalog=catalog or AssetCatalog(project);cache=UsdGeom.XformCache();bound={};objects=[];proof=[];mapping_by_manifest={}
     for path,r in resolutions.items():
         body=stage.GetPrimAtPath(r.source_path)
         if not body:raise MappingError("missing official authored body: "+r.source_path)
@@ -183,7 +183,17 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
                 while owner and str(owner.GetPath()) not in sources:owner=owner.GetParent()
                 if not owner or str(owner.GetPath())!=r.source_path:continue
                 match=catalog.match(prim);local,_=cache.ComputeRelativeTransform(prim,body)
-                visuals.append(dict(product=match["product"],**decompose(local)))
+                visual=dict(product=match["product"],**decompose(local))
+                mapping=mapping_by_manifest.get(match["manifest"])
+                if mapping is None:
+                    from isaaclab_o3de.scene_import.native_material_payload import load_robot_mapping
+                    mapping=load_robot_mapping(match["manifest"]);mapping_by_manifest[match["manifest"]]=mapping
+                from isaaclab_o3de.scene_import.native_material_payload import require_aligned_materials
+                identities=set(match.get("authored_identities") or ())
+                identities.update({match.get("export_source"),match.get("usd_path"),str(prim.GetPath())})
+                materials=require_aligned_materials(mapping,identities,context="build_auto_objects "+str(prim.GetPath()))
+                if materials:visual["materials"]=materials
+                visuals.append(visual)
                 evidence.append(match|dict(local_rows=[[float(x) for x in row] for row in local]))
             if not visuals:raise MappingError("published body has no supported visible export; refusing omission: "+path)
             bound[r.source_path]=(visuals,evidence)

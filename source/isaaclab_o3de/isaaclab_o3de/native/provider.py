@@ -40,8 +40,8 @@ def _vector(value: Any, size: int, name: str) -> list[float]:
 
 
 def _visual(value: dict) -> dict:
-    if not isinstance(value, dict) or value.keys() - {"product", "position", "quaternion", "scale"}:
-        raise ValueError("visual must contain only product and local transform fields")
+    if not isinstance(value, dict) or value.keys() - {"product", "position", "quaternion", "scale", "materials"}:
+        raise ValueError("visual must contain only product, local transform fields, and optional materials")
     product = value.get("product", "")
     if (
         not isinstance(product, str)
@@ -50,12 +50,17 @@ def _visual(value: dict) -> dict:
         or any(part in ("", ".", "..") for part in product.split("/"))
     ):
         raise ValueError("product must be a cache-relative .azmodel path without traversal")
-    return {
+    visual = {
         "product": product,
         "position": _vector(value.get("position", [0, 0, 0]), 3, "position"),
         "quaternion": _vector(value.get("quaternion", [0, 0, 0, 1]), 4, "quaternion"),
         "scale": _vector(value.get("scale", [1, 1, 1]), 3, "scale"),
     }
+    if "materials" in value:
+        from isaaclab_o3de.scene_import.native_material_payload import validate_native_materials
+
+        visual["materials"] = validate_native_materials(value["materials"])
+    return visual
 
 
 class NativeSceneBinding:

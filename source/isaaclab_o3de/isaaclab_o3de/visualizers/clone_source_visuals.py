@@ -143,7 +143,18 @@ def bind_published_bodies(plan, published_paths, stage, mapping):
             if not visual:
                 raise SourceResolutionError(f"Franka visual not in clone source USD: {usd_path}")
             pose = decompose(visual["local"])
-            visuals.append(dict(product=spec["product"], **pose))
+            item = dict(product=spec["product"], **pose)
+            from isaaclab_o3de.scene_import.native_material_payload import maybe_parse_mapping, unique_materials_for_identities
+            parsed = maybe_parse_mapping(mapping)
+            if parsed is not None:
+                payload = unique_materials_for_identities(parsed, {spec.get("prim_path")})
+                if payload is None:
+                    raise SourceResolutionError("could not uniquely align a mapping visual for materials: " + str(spec.get("prim_path")))
+                if payload:
+                    item["materials"] = payload
+            elif mapping.get("materials") or mapping.get("mesh_assets"):
+                raise SourceResolutionError("mapping looks like schema v2 but could not be parsed for materials")
+            visuals.append(item)
             evidence.append(dict(usd_path=usd_path, manifest_mesh=spec.get("mesh_asset_id", spec["product"]), local_rows=visual["local"]))
         objects.append(dict(path=published, visuals=visuals))
         proof.append(dict(path=published, source_path=resolved.source_path, env_id=resolved.env_id, visuals=evidence))
@@ -227,6 +238,13 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
                 local, _ = cache.ComputeRelativeTransform(prim, body)
                 asset = assets[spec["mesh_asset_id"]]
                 visual = dict(product=asset["o3de_product"], **decompose(local))
+                from isaaclab_o3de.scene_import.native_material_payload import parse_or_reject_full_mapping, unique_materials_for_identities
+                parsed = parse_or_reject_full_mapping(mapping, context="build_objects")
+                payload = unique_materials_for_identities(parsed, {spec.get("prim_path"), str(prim.GetPath())})
+                if payload is None:
+                    raise SourceResolutionError("could not uniquely align a mapping visual for materials: " + spec["prim_path"])
+                if payload:
+                    visual["materials"] = payload
                 visuals.append(visual)
                 evidence.append(dict(usd_path=str(prim.GetPath()), source_path=resolved.source_path, manifest_mesh=asset["mesh_asset_id"], local_rows=[[float(x) for x in row] for row in local]))
         elif leaf in dynamics:
@@ -257,6 +275,13 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
             asset = select_geometry(object_assets, low, high, count, faces, implicit)
             local, _ = cache.ComputeRelativeTransform(prim, body)
             visual = dict(product=asset["o3de_product"], **decompose(local))
+            from isaaclab_o3de.scene_import.native_material_payload import parse_or_reject_full_mapping, unique_materials_for_identities
+            parsed = parse_or_reject_full_mapping(mapping, context="build_objects")
+            payload = unique_materials_for_identities(parsed, {str(prim.GetPath())})
+            if payload is None:
+                raise SourceResolutionError("could not uniquely align a mapping visual for materials: " + str(prim.GetPath()))
+            if payload:
+                visual["materials"] = payload
             visuals.append(visual)
             evidence.append(dict(usd_path=str(prim.GetPath()), source_path=resolved.source_path, manifest_mesh=asset["mesh_asset_id"], bbox_min=low, bbox_max=high, points=count, faces=faces, implicit=implicit))
         else:
