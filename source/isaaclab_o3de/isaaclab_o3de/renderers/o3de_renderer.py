@@ -145,7 +145,11 @@ import numpy as np
 
 from isaaclab.renderers.base_renderer import BaseRenderer
 from isaaclab.renderers.output_contract import RenderBufferKind, RenderBufferSpec
-from isaaclab_o3de.renderers.o3de_renderer_cfg import O3DERendererCfg
+from isaaclab_o3de.renderers.o3de_renderer_cfg import (
+    O3DERendererCfg,
+    reject_simple_shading_data_types,
+    reject_visual_material_usage,
+)
 from isaaclab_o3de.renderers.timing_ledger import finalize_frame_ledger, make_capture_ledger
 
 if TYPE_CHECKING:
@@ -971,6 +975,7 @@ class O3DERenderer(BaseRenderer):
         if not isinstance(cfg, O3DERendererCfg):
             raise TypeError(f"O3DERenderer requires O3DERendererCfg, got {type(cfg).__name__}")
         cfg.validate_config()
+        reject_visual_material_usage(sim, context, entry="O3DERenderer.__init__")
         super().__init__(cfg, sim=sim)
         self.cfg: O3DERendererCfg = cfg
         self._context = context
@@ -1519,6 +1524,7 @@ class O3DERenderer(BaseRenderer):
     def _requested_kinds(self, spec: Any) -> tuple[str, ...]:
         cfg = getattr(spec, "cfg", None)
         data_types = list(getattr(cfg, "data_types", None) or ["rgb"])
+        reject_simple_shading_data_types(data_types)
         unsupported = [name for name in data_types if name not in _DELIVERED_KINDS]
         if unsupported:
             supported = list(_SUPPORTED_KIND_NAMES)
@@ -1574,6 +1580,10 @@ class O3DERenderer(BaseRenderer):
         self._require_live()
         if int(num_envs) <= 0:
             self._fail(f"prepare_stage received non-positive num_envs={num_envs}")
+        try:
+            reject_visual_material_usage(stage, self._sim, self._context, entry="prepare_stage")
+        except ValueError as exc:
+            self._fail(str(exc))
         self._stage = stage
         self._prepared_num_envs = int(num_envs)
         if self._context is None:
@@ -1732,6 +1742,10 @@ class O3DERenderer(BaseRenderer):
         data = self._typed(render_data)
         if not isinstance(output_data, dict) or not output_data:
             self._fail("set_outputs requires a non-empty output_data mapping")
+        try:
+            reject_simple_shading_data_types(output_data)
+        except ValueError as exc:
+            self._fail(str(exc))
         unknown = [name for name in output_data if name not in _DELIVERED_KINDS]
         if unknown:
             self._fail(

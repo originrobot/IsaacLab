@@ -107,6 +107,246 @@ def assert_resolved_o3de_renderer_cfg(renderer_cfg: object) -> "O3DERendererCfg"
     )
 
 
+def reject_simple_shading_data_types(data_types: object) -> None:
+    """Fail-closed when a camera requests a simple_shading_* AOV.
+
+    Official CameraCfg.validate_config already rejects undeclared AOVs, but that
+    hook calls original() first. This check lives on O3DERendererCfg so a hydra
+    or construction path that reaches validate_camera_cfg (or O3DERenderer
+    prepare/create/set_outputs) cannot sneak a simple_shading_* kind through.
+    These kinds are not added to supported_output_types() and are not claimed
+    MDL-equivalent.
+    """
+    names = list(data_types or ())
+    unsupported = [str(name) for name in names if str(name).startswith("simple_shading_")]
+    if unsupported:
+        raise ValueError(
+            "CameraCfg.data_types includes "
+            f"{unsupported}; simple_shading_* is not supported by O3DERendererCfg "
+            "in Phase 1 and is not claimed MDL-equivalent; refusing to start."
+        )
+
+
+_SKIP_WALK_MODULE_PREFIXES = ("numpy", "torch", "warp", "pxr", "usd", "omni", "pxr.")
+_MAX_VISUAL_MATERIAL_WALK_DEPTH = 8
+
+
+def _module_is_skipped(module: str) -> bool:
+    return any(module == prefix or module.startswith(prefix + ".") for prefix in _SKIP_WALK_MODULE_PREFIXES)
+
+
+def _is_asset_visual_material_cfg(obj: object) -> bool:
+    cls = type(obj)
+    module = getattr(cls, "__module__", "") or ""
+    if cls.__name__ == "VisualMaterialCfg" and "assets.visual_material" in module:
+        return True
+    class_type = getattr(obj, "class_type", None)
+    if isinstance(class_type, type):
+        type_module = getattr(class_type, "__module__", "") or ""
+        if class_type.__name__ == "VisualMaterial" and "assets.visual_material" in type_module:
+            return True
+    if isinstance(class_type, str) and "visual_material:VisualMaterial" in class_type.replace(" ", ""):
+        return True
+    return False
+
+
+def _is_visual_material_asset(obj: object) -> bool:
+    cls = type(obj)
+    module = getattr(cls, "__module__", "") or ""
+    return cls.__name__ == "VisualMaterial" and "assets.visual_material" in module
+
+
+def _is_visual_material_batch(obj: object) -> bool:
+    return type(obj).__name__ == "VisualMaterialBatch"
+
+
+def _is_randomize_visual_material(obj: object) -> bool:
+    name = getattr(obj, "__name__", None) or type(obj).__name__
+    if name == "randomize_visual_material":
+        return True
+    if isinstance(obj, str) and "randomize_visual_material" in obj:
+        return True
+    func = getattr(obj, "func", None)
+    if func is not None and func is not obj:
+        if _is_randomize_visual_material(func):
+            return True
+    return False
+
+
+def _looks_like_render_context(obj: object) -> bool:
+    name = type(obj).__name__
+    return name == "RenderContext" or (
+        hasattr(obj, "finalize_consumers") and hasattr(obj, "_visual_materials")
+    )
+
+
+def _child_attrs(obj: object) -> list[tuple[str, object]]:
+    items: list[tuple[str, object]] = []
+    seen: set[str] = set()
+
+    def add(name: str, value: object) -> None:
+        if name in seen:
+            return
+        seen.add(name)
+        items.append((name, value))
+
+    if _looks_like_render_context(obj):
+        add("_visual_materials", getattr(obj, "_visual_materials", None))
+        add("_visual_material_batches", getattr(obj, "_visual_material_batches", None))
+    raw = getattr(obj, "__dict__", None)
+    if isinstance(raw, dict):
+        for name, value in raw.items():
+            if name.startswith("__"):
+                continue
+            add(name, value)
+    try:
+        from dataclasses import fields, is_dataclass
+
+        if is_dataclass(obj) and not isinstance(obj, type):
+            for field in fields(obj):
+                try:
+                    add(field.name, getattr(obj, field.name))
+                except Exception:  # noqa: BLE001
+                    continue
+    except Exception:  # noqa: BLE001
+        pass
+    slots = getattr(type(obj), "__slots__", ())
+    for slot in slots or ():
+        if slot in {"__dict__", "__weakref__"}:
+            continue
+        try:
+            add(slot, getattr(obj, slot))
+        except Exception:  # noqa: BLE001
+            continue
+    return items
+
+
+def collect_visual_material_reasons(root: object, *, path: str = "$") -> list[str]:
+    """Return human-readable reasons if VisualMaterial usage is visible on *root*."""
+    reasons: list[str] = []
+    seen: set[int] = set()
+
+    def walk(obj: object, here: str, depth: int) -> None:
+        if obj is None or depth > _MAX_VISUAL_MATERIAL_WALK_DEPTH:
+            return
+        if isinstance(obj, (int, float, bool, bytes, bytearray, complex)):
+            return
+        ident = id(obj)
+        if ident in seen:
+            return
+        if _is_asset_visual_material_cfg(obj):
+            reasons.append(f"{here}: VisualMaterialCfg asset")
+            seen.add(ident)
+            return
+        if _is_visual_material_asset(obj):
+            reasons.append(f"{here}: VisualMaterial asset")
+            seen.add(ident)
+            return
+        if _is_visual_material_batch(obj):
+            reasons.append(f"{here}: VisualMaterialBatch")
+            seen.add(ident)
+            return
+        if _is_randomize_visual_material(obj):
+            reasons.append(f"{here}: randomize_visual_material")
+            seen.add(ident)
+            return
+        if isinstance(obj, str):
+            compact = obj.replace(" ", "")
+            if "randomize_visual_material" in obj:
+                reasons.append(f"{here}: randomize_visual_material")
+            elif "visual_material:VisualMaterial" in compact:
+                reasons.append(f"{here}: VisualMaterial class_type {obj}")
+            return
+        module = getattr(type(obj), "__module__", "") or ""
+        if _module_is_skipped(module):
+            return
+        if isinstance(obj, type) or module == "builtins":
+            return
+        seen.add(ident)
+        if _looks_like_render_context(obj):
+            materials = getattr(obj, "_visual_materials", None) or []
+            batches = getattr(obj, "_visual_material_batches", None) or ()
+            if materials:
+                reasons.append(f"{here}: registered VisualMaterial assets ({len(list(materials))})")
+            if batches:
+                reasons.append(f"{here}: VisualMaterialBatch present ({len(list(batches))})")
+        if isinstance(obj, dict):
+            for key, value in obj.items():
+                walk(value, f"{here}.{key}", depth + 1)
+            return
+        if isinstance(obj, (list, tuple, set)):
+            for index, value in enumerate(obj):
+                walk(value, f"{here}[{index}]", depth + 1)
+            return
+        for name, value in _child_attrs(obj):
+            walk(value, f"{here}.{name}", depth + 1)
+
+    walk(root, path, 0)
+    return reasons
+
+
+def reject_visual_material_usage(*roots: object, entry: str) -> None:
+    """Fail-closed when a VisualMaterial asset, batch, or randomizer is visible.
+
+    Static spawner PreviewSurfaceCfg / MdlFileCfg (sim.spawners.materials) are
+    not rejected: official Cartpole meshes use those. This does not implement
+    visual_material_writer; writer stays None and this refusal replaces the
+    official finalize_consumers silent skip.
+    """
+    reasons: list[str] = []
+    for index, root in enumerate(roots):
+        reasons.extend(collect_visual_material_reasons(root, path=f"$[{index}]"))
+    if reasons:
+        raise ValueError(
+            "VisualMaterial is not supported by O3DERenderer in Phase 1 "
+            f"({entry}): {'; '.join(reasons)}. visual_material_writer remains None; "
+            "refusing to start rather than silently skip writes."
+        )
+
+
+def _consumer_is_o3de_renderer(consumer: object) -> bool:
+    if consumer is None:
+        return False
+    if type(consumer).__name__ == "O3DERenderer":
+        return True
+    try:
+        from isaaclab_o3de.renderers.o3de_renderer import O3DERenderer
+    except ImportError:
+        return False
+    return isinstance(consumer, O3DERenderer)
+
+
+def _install_o3de_visual_material_finalize_hook() -> None:
+    """Fail at RenderContext.finalize_consumers when an O3DE renderer is present.
+
+    Official default-backend paths (no O3DERenderer in the consumer list) are
+    unchanged, including the writer=None silent skip. Phase 1 must not rely on
+    that skip when the resolved renderer is O3DE.
+    """
+    try:
+        from isaaclab.renderers.render_context import RenderContext
+    except ImportError:
+        return
+    original = RenderContext.finalize_consumers
+    if getattr(original, "_o3de_m05_wrapped", False):
+        return
+
+    def finalize_consumers(self, visualizers, *, rebuild: bool = False):
+        consumers = list(visualizers or ())
+        entries = getattr(self, "_renderer_entries", ())
+        try:
+            consumers.extend(renderer for _cfg, renderer in entries)
+        except Exception:  # noqa: BLE001
+            pass
+        if any(_consumer_is_o3de_renderer(consumer) for consumer in consumers):
+            reject_visual_material_usage(self, *consumers, entry="finalize_consumers")
+        return original(self, visualizers, rebuild=rebuild)
+
+    finalize_consumers._o3de_m05_wrapped = True  # type: ignore[attr-defined]
+    RenderContext.finalize_consumers = finalize_consumers  # type: ignore[method-assign]
+
+
+
 @configclass
 class O3DERendererCfg(RendererCfg):
     """Renderer configuration for the in-process O3DE RTX-standard backend.
@@ -278,6 +518,8 @@ class O3DERendererCfg(RendererCfg):
                 "CameraCfg.isp_cfg is not supported by O3DERendererCfg in Phase 1; refusing to start."
             )
 
+        reject_simple_shading_data_types(getattr(camera_cfg, "data_types", None))
+
         render_settings = getattr(camera_cfg, "render_settings", None)
         if render_settings:
             raise ValueError(
@@ -406,3 +648,4 @@ def _install_camera_cfg_validation_hook() -> None:
 
 
 _install_camera_cfg_validation_hook()
+_install_o3de_visual_material_finalize_hook()
