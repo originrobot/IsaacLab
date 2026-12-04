@@ -3,12 +3,12 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Kitless PTC-54: include exported texture paths in the build_visual_payload material list.
+"""Kitless PTC-54 payload/parse contracts: exported texture paths in build_visual_payload.
 
-No Host, no Create, no textureMap / useTexture binding. Cartpole (no texture keys)
-must stay identical to the phase-1 payload snapshot taken before this change. A
-mapping that declares a texture whose file is missing must fail instead of
-emitting a color-only entry.
+No Host and no Create. Cartpole (no texture keys) must stay identical to the
+phase-1 payload snapshot. A mapping that declares a texture whose file is
+missing must fail instead of emitting a color-only entry. textureMap / useTexture
+binding is covered by test_r24 (PTC-55), not by this file.
 """
 
 from __future__ import annotations
@@ -290,7 +290,8 @@ def test_provider_visual_accepts_optional_texture_fields():
     assert cleaned["materials"][0]["base_color"] == [0.2, 0.2, 0.2]
 
 
-def test_nativehost_parse_accepts_optional_texture_fields_without_binding():
+def test_nativehost_parse_accepts_optional_texture_fields():
+    """Parse-only contract from PTC-54. Binding is covered by test_r24, not here."""
     candidates = [
         Path(r"C:\Users\cloud.jin\Workspace\o3de\Gems\IsaacLabBridge\Code\Source\Host\NativeHost.cpp"),
         Path(r"C:\Users\cloud.jin\Workspace\o3de\Gems\IsaacLabBridge\Code\Include\IsaacLabBridge\RobotStateMapper.h"),
@@ -306,17 +307,6 @@ def test_nativehost_parse_accepts_optional_texture_fields_without_binding():
     assert '{ "slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture" }' in region
     assert "textureMap" not in region
     assert "useTexture" not in region
-    # Application code must not start binding these fields in this ticket.
-    apply_region = source
-    if "bool NativeHost::ApplyMappedMaterials(" in source:
-        apply_region = source.split("bool NativeHost::ApplyMappedMaterials(", 1)[1]
-        # stop at a later method if present
-        for stop in ("bool NativeHost::GetMappedScene", "bool NativeHost::ClearMappedScene", "void NativeHost::"):
-            if stop in apply_region:
-                apply_region = apply_region.split(stop, 1)[0]
-                break
-    assert "textureMap" not in apply_region
-    assert "useTexture" not in apply_region
     header_text = header.read_text(encoding="utf-8")
     assert "baseColorTexture" in header_text
     assert "roughnessTexture" in header_text
