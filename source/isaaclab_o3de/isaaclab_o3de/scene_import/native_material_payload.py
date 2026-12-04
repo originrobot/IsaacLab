@@ -27,7 +27,9 @@ from typing import Any
 from isaaclab_o3de.bridge.state_publisher import build_visual_payload
 from isaaclab_o3de.scene_import import robot_mapping
 
-ALLOWED_MATERIAL_KEYS = frozenset({"slot", "base_color", "roughness", "metallic"})
+ALLOWED_MATERIAL_KEYS = frozenset(
+    {"slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture"}
+)
 CARTPOLE_MAPPING = Path(
     r"C:\Users\cloud.jin\Workspace\IsaacLabO3DEProject-ptc17\mappings_v2.7\cartpole.json"
 )
@@ -140,7 +142,10 @@ def validate_native_materials(value: Any) -> list[dict]:
     out: list[dict] = []
     for entry in value:
         if not isinstance(entry, dict) or entry.keys() - ALLOWED_MATERIAL_KEYS:
-            raise ValueError("materials entry must contain only slot, base_color, roughness, metallic")
+            raise ValueError(
+                "materials entry must contain only slot, base_color, roughness, metallic, "
+                "base_color_texture, roughness_texture"
+            )
         slot = entry.get("slot")
         if not isinstance(slot, str) or not slot:
             raise ValueError("materials entry requires a non-empty slot")
@@ -154,6 +159,12 @@ def validate_native_materials(value: Any) -> list[dict]:
             cleaned["roughness"] = _finite_unit_scalar(entry["roughness"], "roughness")
         if "metallic" in entry:
             cleaned["metallic"] = _finite_unit_scalar(entry["metallic"], "metallic")
+        for texture_key in ("base_color_texture", "roughness_texture"):
+            if texture_key in entry:
+                value = entry[texture_key]
+                if not isinstance(value, str) or not value:
+                    raise ValueError(f"{texture_key} must be a non-empty string")
+                cleaned[texture_key] = value
         out.append(cleaned)
     return out
 

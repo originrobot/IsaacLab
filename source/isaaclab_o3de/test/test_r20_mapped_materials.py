@@ -152,6 +152,22 @@ def test_visual_and_descriptor_accept_legal_materials_and_reject_illegal():
         _visual({**legal, "materials": [{"slot": "mesh", "emissive": [1, 1, 1]}]})
     with pytest.raises(ValueError, match="only slot, base_color, roughness, metallic"):
         _visual({**legal, "materials": [{"slot": "mesh", "texture": "x.png"}]})
+    accepted = _visual(
+        {
+            **legal,
+            "materials": [
+                {
+                    "slot": "mesh",
+                    "base_color": [0.1, 0.2, 0.3],
+                    "base_color_texture": "assets/usdrouteb/example.png",
+                    "roughness_texture": "assets/usdrouteb/rough.png",
+                }
+            ],
+        }
+    )
+    assert accepted["materials"][0]["base_color_texture"] == "assets/usdrouteb/example.png"
+    assert accepted["materials"][0]["roughness_texture"] == "assets/usdrouteb/rough.png"
+    assert accepted["materials"][0]["base_color"] == [0.1, 0.2, 0.3]
     with pytest.raises(ValueError, match="non-empty slot"):
         _visual({**legal, "materials": [{"base_color": [0.1, 0.2, 0.3]}]})
     with pytest.raises(ValueError, match=r"\[0, 1\]"):
@@ -247,7 +263,7 @@ def test_parse_native_scene_source_allows_optional_materials_and_does_not_call_t
     assert '"product", "position", "quaternion", "scale", "materials"' in parse or (
         '{"product", "position", "quaternion", "scale", "materials"}' in parse
     )
-    assert '"slot", "base_color", "roughness", "metallic"' in region
+    assert '"slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture"' in region
     assert "TryApplyMaterials" not in region
     assert "MaterialOverrideSpec" in region
     # Application / read-back belong to step D / PTC-50 and must not sneak into this parse-only change.

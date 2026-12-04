@@ -486,6 +486,8 @@ def build_visual_payload(
     mesh_assets: dict[str, robot_mapping.MeshAssetSpec],
     materials: dict[str, robot_mapping.MaterialSpec],
     legacy_axis: bool,
+    *,
+    project_root: str | None = None,
 ) -> dict[str, Any]:
     """Resolve one mesh visual into its ``load_scene`` entry.
 
@@ -494,8 +496,11 @@ def build_visual_payload(
     ``rotation_xyzw``, and per-axis ``scale`` (``T · R · S``, relative to the owning link or body
     for objects and in world space for statics), and ``materials``: one entry per material slot
     of the mesh that has a material, with the Atom StandardPBR values to apply (``base_color``
-    premultiplied with the OmniPBR tint and clamped to [0, 1], ``roughness``, ``metallic``; a
-    value the material does not author is omitted, keeping the mesh default).
+    premultiplied with the OmniPBR tint and clamped to [0, 1], ``roughness``, ``metallic``, and
+    authored ``base_color_texture`` / ``roughness_texture`` paths; a value the material does not
+    author is omitted, keeping the mesh default). A declared texture whose file is not on disk
+    raises :class:`~isaaclab_o3de.scene_import.robot_mapping.SceneError` instead of emitting a
+    color-only entry. Presence of a texture does not omit ``base_color``.
 
     Args:
         visual: The validated visual.
@@ -503,6 +508,8 @@ def build_visual_payload(
         materials: The mapping's materials by path.
         legacy_axis: Right-multiply ``Rz(180°)`` first — the kit v1 axis correction
             (:attr:`~isaaclab_o3de.scene_import.robot_mapping.RobotMapping.needs_legacy_axis_fix`).
+        project_root: Directory used to resolve relative exported texture paths; defaults to
+            :data:`~isaaclab_o3de.scene_import.robot_mapping.DEFAULT_O3DE_PROJECT_ROOT`.
 
     Returns:
         The visual's ``load_scene`` entry.
@@ -529,6 +536,17 @@ def build_visual_payload(
             entry["roughness"] = material.roughness
         if material.metallic is not None:
             entry["metallic"] = material.metallic
+        for texture_key in robot_mapping.EXPORTED_TEXTURE_KEYS:
+            authored = getattr(material, texture_key)
+            if authored is None:
+                continue
+            resolved = robot_mapping.resolve_exported_texture_path(authored, project_root)
+            if not resolved.is_file():
+                raise robot_mapping.SceneError(
+                    f"materials[{material.path!r}].{texture_key}: mapping declared texture "
+                    f"{authored!r} but the file is not at {resolved}."
+                )
+            entry[texture_key] = authored
         if len(entry) > 1:
             slot_materials.append(entry)
     return {

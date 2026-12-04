@@ -54,9 +54,11 @@ placeholder boxes with real meshes exported by the USD→glTF kit (``manifest_ve
   the material slots of its primitives (``primitives[].material_slot``: ``"mesh"`` or
   ``"subset:<GeomSubset name>"``). Audit fields the kit writes are accepted and ignored.
 - ``materials``: USD material path → parameters. ``base_color`` (premultiplied with
-  ``base_color_tint``), ``roughness``, and ``metallic`` are applied; every other key is carried
-  for auditing only (textures are not applied yet; kit v2.4 texture values are project-relative
-  paths, ``<product_root>/textures/<name>``).
+  ``base_color_tint``), ``roughness``, and ``metallic`` are applied. Authored
+  ``base_color_texture`` and ``roughness_texture`` (project-relative paths) are stored and
+  included in the visual payload; a declared path whose file is missing fails closed instead of
+  emitting a color-only payload. Binding ``textureMap`` / ``useTexture`` is a later step. Every
+  other key remains unparsed (kit v2.4 texture values are project-relative paths).
 - ``robots[].links[]`` carry ``visuals[]`` instead of ``size``/``color``; ``dynamic_objects[]``
   and ``static_objects[]`` carry ``visuals[]`` instead of ``shape``/``size``/``color``. A visual
   names its ``mesh_asset_id``, a column-vector 4x4 ``local_to_link`` (links and dynamic objects:
@@ -111,6 +113,7 @@ import math
 import os
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, overload
 
 from isaaclab_o3de.scene_import import visual_transforms
@@ -144,6 +147,24 @@ MESH_MATERIAL_SLOT = "mesh"
 
 SUBSET_SLOT_PREFIX = "subset:"
 """Prefix of a GeomSubset's material slot; the rest is the key into ``visuals[].subset_materials``."""
+
+# Exported texture keys that belong on MaterialSpec and on the visual payload.
+# Other mapping keys stay unparsed. Binding textureMap / useTexture is a later step.
+EXPORTED_TEXTURE_KEYS = ("base_color_texture", "roughness_texture")
+
+DEFAULT_O3DE_PROJECT_ROOT = Path(r"C:\Users\cloud.jin\Workspace\IsaacLabO3DEProject-ptc17")
+"""Project root used to resolve mapping-relative exported texture paths."""
+
+
+def resolve_exported_texture_path(
+    authored: str, project_root: str | Path | None = None
+) -> Path:
+    """Resolve a mapping texture path: absolute as-is, otherwise under ``project_root``."""
+    path = Path(authored)
+    if path.is_absolute():
+        return path
+    root = Path(project_root) if project_root is not None else DEFAULT_O3DE_PROJECT_ROOT
+    return root / path
 
 _TOP_LEVEL_FIELDS = ("mapping_version", "scene_id", "robots", "static_objects", "dynamic_objects", "camera_mounts")
 _ROBOT_FIELDS = ("name", "links")
@@ -290,6 +311,12 @@ class MaterialSpec:
 
     metallic: float | None = None
     """``metallic.factor`` in [0, 1]; ``None`` keeps the mesh default."""
+
+    base_color_texture: str | None = None
+    """Exported ``base_color_texture`` path as authored in the mapping, or ``None`` if omitted."""
+
+    roughness_texture: str | None = None
+    """Exported ``roughness_texture`` path as authored in the mapping, or ``None`` if omitted."""
 
     def __post_init__(self) -> None:
         """Coerce vector inputs (lists from JSON) to tuples so specs stay hashable."""
@@ -925,12 +952,18 @@ def _parse_material(key: Any, data: Any, path: str) -> MaterialSpec:
         value = material.get(name)
         return None if value is None else _parse_number(value, f"{path}.{name}")
 
+    def optional_texture(name: str) -> str | None:
+        value = material.get(name)
+        return None if value is None else _parse_str(value, f"{path}.{name}")
+
     return MaterialSpec(
         path=_parse_str(key, path),
         base_color=optional_vec("base_color"),
         base_color_tint=optional_vec("base_color_tint"),
         roughness=optional_number("roughness"),
         metallic=optional_number("metallic"),
+        base_color_texture=optional_texture("base_color_texture"),
+        roughness_texture=optional_texture("roughness_texture"),
     )
 
 

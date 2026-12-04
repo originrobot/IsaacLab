@@ -64,10 +64,11 @@ def _function(source: str, signature: str, *stop_at: str) -> str:
 def test_parse_material_overrides_onlymembers_still_rejects_emissive_and_texture():
     source = _read(_native_host_cpp())
     region = _function(source, "bool ParseMaterialOverrides(", "bool SafeProduct(", "bool ParseNativeScene(")
-    assert '{ "slot", "base_color", "roughness", "metallic" }' in region
+    assert '{ "slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture" }' in region
     assert "emissive" not in region
-    assert "texture" not in region
-    # Provider already rejects unknown keys; C++ OnlyMembers must stay the same four.
+    assert "textureMap" not in region
+    assert "useTexture" not in region
+    # Unknown keys stay rejected; the two official optional texture fields are allowed.
     with pytest.raises(ValueError, match="materials"):
         _visual(
             {
