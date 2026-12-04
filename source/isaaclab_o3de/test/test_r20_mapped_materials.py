@@ -11,6 +11,9 @@ StandardPBR type defaults of roughness.factor=1.0 and metallic.factor=0.0 are
 allowed and must be recorded; they must not be rewritten to 0.5.
 
 These tests do not claim RTX pixel equivalence, N02 closure, or Phase 2 close.
+
+Step G adds hash / load_mapped_scene coverage for a legacy descriptor
+without materials versus one with materials. Still kitless: no Host.
 """
 
 from __future__ import annotations
@@ -26,6 +29,11 @@ import warp as wp
 from isaaclab.scene_data import SceneDataBackend, SceneDataFormat, SceneDataProvider
 from isaaclab_o3de.bridge.state_publisher import build_visual_payload
 from isaaclab_o3de.native.provider import NativeSceneBinding, _visual
+from isaaclab_o3de.native_context import (
+    ContextState,
+    NativeContextFailedError,
+    O3DENativeContext,
+)
 from isaaclab_o3de.scene_import.native_material_payload import (
     CARTPOLE_MAPPING,
     load_robot_mapping,
@@ -256,3 +264,79 @@ def test_legacy_descriptor_without_materials_still_binds():
     visual = json.loads(binding.scene_descriptor)["objects"][0]["visuals"][0]
     assert "materials" not in visual
     assert visual["product"] == PRODUCT
+
+
+def _cartpole_legacy_and_materials_descriptors() -> tuple[str, str]:
+    """Same cartpole objects: one visual list omits materials, the other includes them."""
+    mapping = _cartpole_mapping()
+    paths = [f"/World/envs/env_0/{name}" for name in LINK_ORDER]
+    legacy_objects = []
+    material_objects = []
+    for path, (_name, visual) in zip(paths, _link_visuals(mapping), strict=True):
+        asset = mesh_asset_map(mapping)[visual.mesh_asset_id]
+        materials = materials_payload_for_visual(mapping, visual)
+        base = {
+            "product": asset.o3de_product,
+            "quaternion": [0.0, 0.0, 0.0, 1.0],
+        }
+        legacy_objects.append({"path": path, "visuals": [dict(base)]})
+        material_objects.append({"path": path, "visuals": [{**base, "materials": materials}]})
+    legacy = NativeSceneBinding(SceneDataProvider(_PublishedCpuBackend(paths)), legacy_objects).scene_descriptor
+    with_materials = NativeSceneBinding(
+        SceneDataProvider(_PublishedCpuBackend(paths)), material_objects
+    ).scene_descriptor
+    return legacy, with_materials
+
+
+def _mock_open_context() -> O3DENativeContext:
+    class _Module:
+        def __init__(self) -> None:
+            self.loads = 0
+            self.generation = 0
+
+        def load_mapped_scene(self, text: str) -> int:
+            self.loads += 1
+            self.generation += 1
+            return self.generation
+
+        def scene_ready(self) -> bool:
+            return True
+
+        def scene_generation(self) -> int:
+            return self.generation
+
+        def is_open(self) -> bool:
+            return True
+
+    ctx = O3DENativeContext()
+    ctx._state = ContextState.OPEN_IDLE
+    ctx._native = _Module()
+    return ctx
+
+
+def test_legacy_descriptor_hash_differs_from_materials_descriptor():
+    """Old JSON still parses; adding materials changes the scene-descriptor hash."""
+    legacy, with_materials = _cartpole_legacy_and_materials_descriptors()
+    legacy_visual = json.loads(legacy)["objects"][0]["visuals"][0]
+    material_visual = json.loads(with_materials)["objects"][0]["visuals"][0]
+    assert "materials" not in legacy_visual
+    assert material_visual["materials"]
+    assert material_visual["product"] == legacy_visual["product"]
+    legacy_hash = O3DENativeContext.hash_scene_descriptor(legacy, kind="mapped")
+    materials_hash = O3DENativeContext.hash_scene_descriptor(with_materials, kind="mapped")
+    assert legacy_hash != materials_hash
+
+
+def test_load_mapped_scene_fail_closed_when_legacy_then_materials():
+    """Same process: load a no-materials descriptor, then one with materials, must refuse."""
+    legacy, with_materials = _cartpole_legacy_and_materials_descriptors()
+    ctx = _mock_open_context()
+    first = ctx.load_mapped_scene(legacy)
+    assert first == 1
+    assert ctx.native_load_count == 1
+    assert ctx.load_mapped_scene(legacy) == 1
+    assert ctx.native_load_count == 1
+    with pytest.raises(NativeContextFailedError, match="scene descriptor mismatch"):
+        ctx.load_mapped_scene(with_materials)
+    assert ctx.native_load_count == 1
+    assert ctx.is_failed()
