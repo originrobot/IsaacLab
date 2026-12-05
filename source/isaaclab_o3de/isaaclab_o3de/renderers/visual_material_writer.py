@@ -1,20 +1,24 @@
 # Copyright (c) Contributors to the Open 3D Engine Project.
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""O3DE Host-thread VisualMaterial writer (PTC-60/61).
+"""O3DE Host-thread VisualMaterial writer (PTC-60/61/65).
 
 Maps VisualMaterialBatch.material_paths (USD material paths) onto already-loaded
 Atom material instances via a RobotMapping-derived path table, then writes
 supported numeric channels through NativeHost.set_mapped_material_properties.
 
-First cut supports only untextured ``color`` -> Atom ``baseColor.color`` (linear RGB
-as provided; Atom linear interpretation remains unverified). Unsupported channels
-and textured color targets fail closed. UV constants stay on the Load path.
+Supported channels (PTC-65 / PTC-64 contract):
+- ``color`` -> Atom ``baseColor.color`` (linear RGB as provided; Atom linear
+  interpretation remains unverified). Untextured: keep PTC-60 behavior. Textured:
+  write color while keeping ``useTexture=true`` (Multiply tint×texture); never
+  turn the texture off as a fake tint.
+- ``roughness`` -> ``roughness.factor``; ``metallic`` -> ``metallic.factor``.
+  Missing values are not invented.
 
-PTC-61 timing: ``set_mapped_material_properties`` is Host-thread synchronous
-(Native SetPropertyValue + immediate property get). The writer verifies color
-writes via ``get_mapped_materials`` before returning, without requiring an
-offscreen Tick / read_output. If that pre-Tick readback does not match, it
-fails closed rather than claiming the material was updated.
+Unsupported channels fail closed. UV constants stay on the Load path.
+``specular_level`` is not mapped to ``specularF0.factor``.
+
+Timing: Host-thread synchronous; writer verifies via ``get_mapped_materials``
+before returning without requiring an offscreen Tick / read_output.
 """
 
 from __future__ import annotations
@@ -26,14 +30,12 @@ if TYPE_CHECKING:
     from isaaclab.renderers.base_renderer import VisualMaterialBatch
     from isaaclab_o3de.scene_import.robot_mapping import RobotMapping
 
-SUPPORTED_CHANNELS = frozenset({"color"})
+SUPPORTED_CHANNELS = frozenset({"color", "roughness", "metallic"})
 # Channels that must fail if present in a batch (not silently skipped).
 EXPLICITLY_UNSUPPORTED_CHANNELS = frozenset(
     {
         "specular",
         "specular_level",
-        "roughness",
-        "metallic",
         "emissive_color",
         "emissive_intensity",
         "opacity",
@@ -185,19 +187,26 @@ class O3DEVisualMaterialWriter:
                         f"material_path {material_path!r} is not in the Atom path map after LoadMappedScene; "
                         "refusing to guess a target instance"
                     )
-                if channel == "color" and material_path in self._textured:
-                    raise ValueError(
-                        f"material_path {material_path!r} has a diffuse/base_color texture; "
-                        "first-cut color writer does not approximate diffuse_tint and fails closed"
-                    )
 
-        # Resolve full-sync write plan once (path, visual_index, slot, material_row).
+        # Resolve full-sync write plans once (path, visual_index, slot, material_row).
         self._color_plan: list[tuple[AtomMaterialTarget, int]] = []
+        self._roughness_plan: list[tuple[AtomMaterialTarget, int]] = []
+        self._metallic_plan: list[tuple[AtomMaterialTarget, int]] = []
         color = self._batches.get("color")
         if color is not None:
             for row, material_path in enumerate(color.material_paths):
                 for target in self._path_map[material_path]:
                     self._color_plan.append((target, row))
+        roughness = self._batches.get("roughness")
+        if roughness is not None:
+            for row, material_path in enumerate(roughness.material_paths):
+                for target in self._path_map[material_path]:
+                    self._roughness_plan.append((target, row))
+        metallic = self._batches.get("metallic")
+        if metallic is not None:
+            for row, material_path in enumerate(metallic.material_paths):
+                for target in self._path_map[material_path]:
+                    self._metallic_plan.append((target, row))
 
     def _tick_count(self) -> int | None:
         if not hasattr(self._native, "tick_count"):
@@ -207,26 +216,82 @@ class O3DEVisualMaterialWriter:
         except Exception:
             return None
 
-    def _verify_color_writes_before_next_tick(self, writes: list[dict[str, Any]]) -> dict[str, Any]:
-        """Prove Atom already holds the written colors without requiring an offscreen Tick."""
+
+    def _index_slots(self, materials_json: Mapping[str, Any]) -> dict[tuple[str, int, str], dict[str, Any]]:
+        out: dict[tuple[str, int, str], dict[str, Any]] = {}
+        for visual in materials_json.get("visuals", []) or []:
+            path = visual.get("path")
+            if not isinstance(path, str):
+                continue
+            visual_index = int(visual.get("visual_index", 0))
+            for slot in visual.get("slots", []) or []:
+                name = slot.get("slot")
+                if not isinstance(name, str):
+                    continue
+                out[(path, visual_index, name)] = slot
+        return out
+
+    def _verify_writes_before_next_tick(
+        self,
+        writes: list[dict[str, Any]],
+        *,
+        expect_use_texture_true_for: set[tuple[str, int, str]] | None = None,
+    ) -> dict[str, Any]:
+        """Prove Atom already holds the written properties without requiring an offscreen Tick."""
         import json
 
         raw = self._native.get_mapped_materials()
         data = json.loads(raw)
-        indexed = index_mapped_base_colors(data)
+        indexed = self._index_slots(data)
         checked = []
+        expect_tex = expect_use_texture_true_for or set()
         for write in writes:
             key = (write["path"], int(write["visual_index"]), write["slot"])
-            found = indexed.get(key)
-            expected = write["base_color"]
-            if not _color_close(found, expected, tol=self._readback_tol):
+            slot = indexed.get(key)
+            if slot is None:
                 raise RuntimeError(
-                    "O3DE visual_material_writer: color write is not visible on Atom via "
-                    f"get_mapped_materials before the next Tick/read_output for {key}: "
-                    f"readback={found!r} expected={expected!r}. Failing closed rather than "
-                    "claiming the material was updated."
+                    f"O3DE visual_material_writer: post-write readback missing slot {key}; "
+                    "failing closed rather than claiming the material was updated before next Tick/read_output"
                 )
-            checked.append({"key": list(key), "readback": found, "expected": list(expected)})
+            entry: dict[str, Any] = {"key": list(key)}
+            if "base_color" in write:
+                found = slot.get("baseColor.color")
+                expected = write["base_color"]
+                if not _color_close(found, expected, tol=self._readback_tol):
+                    raise RuntimeError(
+                        "O3DE visual_material_writer: color write is not visible on Atom via "
+                        f"get_mapped_materials before the next Tick/read_output for {key}: "
+                        f"readback={found!r} expected={expected!r}. Failing closed."
+                    )
+                entry["baseColor.color"] = found
+                if key in expect_tex:
+                    use_tex = slot.get("baseColor.useTexture")
+                    if use_tex is not True:
+                        raise RuntimeError(
+                            "O3DE visual_material_writer: textured color write must keep "
+                            f"baseColor.useTexture=true for {key}; readback={use_tex!r}. "
+                            "Refusing to turn the texture off as a fake tint."
+                        )
+                    entry["baseColor.useTexture"] = use_tex
+            if "roughness" in write:
+                found_r = slot.get("roughness.factor")
+                expected_r = float(write["roughness"])
+                if found_r is None or abs(float(found_r) - expected_r) > self._readback_tol:
+                    raise RuntimeError(
+                        "O3DE visual_material_writer: roughness write not visible before next Tick "
+                        f"for {key}: readback={found_r!r} expected={expected_r!r}"
+                    )
+                entry["roughness.factor"] = found_r
+            if "metallic" in write:
+                found_m = slot.get("metallic.factor")
+                expected_m = float(write["metallic"])
+                if found_m is None or abs(float(found_m) - expected_m) > self._readback_tol:
+                    raise RuntimeError(
+                        "O3DE visual_material_writer: metallic write not visible before next Tick "
+                        f"for {key}: readback={found_m!r} expected={expected_m!r}"
+                    )
+                entry["metallic.factor"] = found_m
+            checked.append(entry)
         return {
             "verified_via": "get_mapped_materials",
             "required_tick_for_property_visibility": False,
@@ -238,8 +303,6 @@ class O3DEVisualMaterialWriter:
     def __call__(self, material_offsets: dict[str, Any] | None = None, env_ids: Any | None = None) -> None:
         if self._closed:
             raise RuntimeError("O3DEVisualMaterialWriter.close() already called")
-        # env_ids select per-env material rows when materials are per-environment.
-        # First cut applies the selected material rows; env dimension is folded into material_paths.
         if material_offsets is None:
             selected_channels = set(self._batches)
             row_filter: dict[str, set[int] | None] = {channel: None for channel in selected_channels}
@@ -251,18 +314,19 @@ class O3DEVisualMaterialWriter:
                     raise ValueError(f"material_offsets refers to unknown channel {channel!r}")
                 idxs = _as_cpu_indices(offsets)
                 row_filter[channel] = set(idxs)
-            # Unsupported channel keys in offsets must also fail.
             for channel in selected_channels:
                 if channel not in SUPPORTED_CHANNELS or channel in EXPLICITLY_UNSUPPORTED_CHANNELS:
                     raise ValueError(
                         f"O3DE visual_material_writer does not support channel {channel!r}; failing closed"
                     )
 
-        writes: list[dict[str, Any]] = []
+        # Merge per-target optional fields into one write entry dict keyed by target.
+        merged: dict[tuple[str, int, str], dict[str, Any]] = {}
+        expect_tex: set[tuple[str, int, str]] = set()
+
         if "color" in selected_channels:
             batch = self._batches["color"]
             allowed = row_filter.get("color")
-            # values shape: [num_materials, 3] (or with env already expanded into material_paths)
             values = batch.values.detach().cpu().tolist()
             for target, row in self._color_plan:
                 if allowed is not None and row not in allowed:
@@ -270,18 +334,58 @@ class O3DEVisualMaterialWriter:
                 rgb = values[row]
                 if not isinstance(rgb, (list, tuple)) or len(rgb) < 3:
                     raise ValueError(f"color row {row} must be an RGB triple, got {rgb!r}")
-                writes.append(
-                    {
-                        "path": target.path,
-                        "visual_index": target.visual_index,
-                        "slot": target.slot,
-                        "base_color": [float(rgb[0]), float(rgb[1]), float(rgb[2])],
-                    }
+                key = (target.path, int(target.visual_index), target.slot)
+                entry = merged.setdefault(
+                    key,
+                    {"path": target.path, "visual_index": target.visual_index, "slot": target.slot},
                 )
+                entry["base_color"] = [float(rgb[0]), float(rgb[1]), float(rgb[2])]
+                # Mark textured targets so Native keeps useTexture=true; verify after write.
+                # material_paths row maps to USD material path via color batch.
+                mat_path = batch.material_paths[row]
+                if mat_path in self._textured:
+                    expect_tex.add(key)
 
+        if "roughness" in selected_channels:
+            batch = self._batches["roughness"]
+            allowed = row_filter.get("roughness")
+            values = batch.values.detach().cpu().tolist()
+            for target, row in self._roughness_plan:
+                if allowed is not None and row not in allowed:
+                    continue
+                val = values[row]
+                if isinstance(val, (list, tuple)):
+                    if len(val) != 1:
+                        raise ValueError(f"roughness row {row} must be a scalar, got {val!r}")
+                    val = val[0]
+                key = (target.path, int(target.visual_index), target.slot)
+                entry = merged.setdefault(
+                    key,
+                    {"path": target.path, "visual_index": target.visual_index, "slot": target.slot},
+                )
+                entry["roughness"] = float(val)
+
+        if "metallic" in selected_channels:
+            batch = self._batches["metallic"]
+            allowed = row_filter.get("metallic")
+            values = batch.values.detach().cpu().tolist()
+            for target, row in self._metallic_plan:
+                if allowed is not None and row not in allowed:
+                    continue
+                val = values[row]
+                if isinstance(val, (list, tuple)):
+                    if len(val) != 1:
+                        raise ValueError(f"metallic row {row} must be a scalar, got {val!r}")
+                    val = val[0]
+                key = (target.path, int(target.visual_index), target.slot)
+                entry = merged.setdefault(
+                    key,
+                    {"path": target.path, "visual_index": target.visual_index, "slot": target.slot},
+                )
+                entry["metallic"] = float(val)
+
+        writes = list(merged.values())
         if not writes:
-            # Full sync with only unsupported channels already rejected at init.
-            # Partial sync that selects zero rows is a no-op success.
             self.last_timing = {
                 "writes": 0,
                 "tick_count_before": self._tick_count(),
@@ -299,7 +403,7 @@ class O3DEVisualMaterialWriter:
 
         verify_info = None
         if self._verify_before_return:
-            verify_info = self._verify_color_writes_before_next_tick(writes)
+            verify_info = self._verify_writes_before_next_tick(writes, expect_use_texture_true_for=expect_tex)
         tick_after_verify = self._tick_count()
 
         self.last_timing = {
@@ -309,7 +413,8 @@ class O3DEVisualMaterialWriter:
             "tick_count_after_verify": tick_after_verify,
             "writer_did_not_require_tick_for_visibility": True,
             "pre_tick_readback_verified": verify_info,
-            "note_zh": "属性在 set_mapped 返回后即可经 get_mapped_materials 读到；不等待下一次离屏 Tick/read_output。",
+            "textured_color_keys_kept_use_texture_true": [list(k) for k in sorted(expect_tex)],
+            "note_zh": "属性在 set_mapped 返回后即可经 get_mapped_materials 读到；不等待下一次离屏 Tick/read_output。有贴图 color 保持 useTexture=true。",
         }
 
     def close(self) -> None:
@@ -318,3 +423,5 @@ class O3DEVisualMaterialWriter:
         self._path_map = {}
         self._batches = {}
         self._color_plan = []
+        self._roughness_plan = []
+        self._metallic_plan = []

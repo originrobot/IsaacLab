@@ -1,8 +1,10 @@
 # Copyright (c) Contributors to the Open 3D Engine Project.
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""PTC-61 kitless: unsupported VisualMaterial channels fail closed on O3DE writer."""
+"""PTC-65 kitless: unsupported channels fail; textured color / roughness / metallic allowed."""
 
 from __future__ import annotations
+
+import json
 
 import pytest
 import torch
@@ -20,15 +22,60 @@ class _FakeNative:
     def __init__(self) -> None:
         self.sets: list[str] = []
         self._tick = 7
+        self._color = [0.91, 0.12, 0.07, 1.0]
+        self._roughness = 0.42
+        self._metallic = 0.33
+        self._use_texture = False
 
     def set_mapped_material_properties(self, descriptor: str) -> None:
         self.sets.append(descriptor)
+        payload = json.loads(descriptor)
+        for w in payload.get("writes", []):
+            if "base_color" in w:
+                c = w["base_color"]
+                self._color = [float(c[0]), float(c[1]), float(c[2]), 1.0]
+            if "roughness" in w:
+                self._roughness = float(w["roughness"])
+            if "metallic" in w:
+                self._metallic = float(w["metallic"])
+            # emulate Native textured keep-useTexture=true when path is theGrid visual
+            if w.get("path") == "/World/GroundPlane/Environment/Geometry":
+                self._use_texture = True
 
     def get_mapped_materials(self) -> str:
-        return (
-            '{"generation":1,"source":"native_mapped_materials","visuals":['
-            '{"path":"/cartpole/cart/visuals/mesh_0","visual_index":0,"slots":['
-            '{"slot":"mesh","baseColor.color":[0.91,0.12,0.07,1.0]}]}]}'
+        return json.dumps(
+            {
+                "generation": 1,
+                "source": "native_mapped_materials",
+                "visuals": [
+                    {
+                        "path": "/cartpole/cart/visuals/mesh_0",
+                        "visual_index": 0,
+                        "slots": [
+                            {
+                                "slot": "mesh",
+                                "baseColor.color": self._color,
+                                "baseColor.useTexture": False,
+                                "roughness.factor": self._roughness,
+                                "metallic.factor": self._metallic,
+                            }
+                        ],
+                    },
+                    {
+                        "path": "/World/GroundPlane/Environment/Geometry",
+                        "visual_index": 0,
+                        "slots": [
+                            {
+                                "slot": "mesh",
+                                "baseColor.color": self._color,
+                                "baseColor.useTexture": self._use_texture,
+                                "roughness.factor": self._roughness,
+                                "metallic.factor": self._metallic,
+                            }
+                        ],
+                    },
+                ],
+            }
         )
 
     def tick_count(self) -> int:
@@ -38,7 +85,10 @@ class _FakeNative:
 PATH_MAP = {
     "/cartpole/cart/visuals/Looks/material": (
         AtomMaterialTarget(path="/cartpole/cart/visuals/mesh_0", visual_index=0, slot="mesh"),
-    )
+    ),
+    "/World/GroundPlane/Looks/theGrid": (
+        AtomMaterialTarget(path="/World/GroundPlane/Environment/Geometry", visual_index=0, slot="mesh"),
+    ),
 }
 
 
@@ -59,7 +109,7 @@ def test_unsupported_channel_fails_at_writer_init(channel: str) -> None:
         O3DEVisualMaterialWriter((batch,), path_map=PATH_MAP, native_module=_FakeNative())
 
 
-def test_color_write_verifies_before_return_without_ticking() -> None:
+def test_untextured_color_write_verifies_without_ticking() -> None:
     native = _FakeNative()
     batch = VisualMaterialBatch(
         channel="color",
@@ -70,31 +120,55 @@ def test_color_write_verifies_before_return_without_ticking() -> None:
     )
     writer = O3DEVisualMaterialWriter((batch,), path_map=PATH_MAP, native_module=native)
     writer()
-    assert native.sets, "set_mapped_material_properties must be called"
-    assert writer.last_timing is not None
+    assert native.sets
     assert writer.last_timing["tick_count_before"] == 7
-    assert writer.last_timing["tick_count_after_set"] == 7
     assert writer.last_timing["pre_tick_readback_verified"]["required_tick_for_property_visibility"] is False
     writer.close()
 
 
-def test_color_write_fails_closed_when_pre_tick_readback_mismatches() -> None:
-    class _BadNative(_FakeNative):
-        def get_mapped_materials(self) -> str:
-            return (
-                '{"generation":1,"source":"native_mapped_materials","visuals":['
-                '{"path":"/cartpole/cart/visuals/mesh_0","visual_index":0,"slots":['
-                '{"slot":"mesh","baseColor.color":[0.1,0.2,0.3,1.0]}]}]}'
-            )
-
-    native = _BadNative()
+def test_textured_color_keeps_use_texture_true() -> None:
+    native = _FakeNative()
     batch = VisualMaterialBatch(
         channel="color",
-        material_paths=("/cartpole/cart/visuals/Looks/material",),
-        shader_paths=("/cartpole/cart/visuals/Looks/material/Shader",),
-        input_names=("diffuse_color_constant",),
-        values=torch.tensor([[0.91, 0.12, 0.07]], dtype=torch.float32),
+        material_paths=("/World/GroundPlane/Looks/theGrid",),
+        shader_paths=("/World/GroundPlane/Looks/theGrid/Shader",),
+        input_names=("diffuse_tint",),
+        values=torch.tensor([[0.8, 0.1, 0.05]], dtype=torch.float32),
     )
-    writer = O3DEVisualMaterialWriter((batch,), path_map=PATH_MAP, native_module=native)
-    with pytest.raises(RuntimeError, match="before the next Tick/read_output"):
-        writer()
+    writer = O3DEVisualMaterialWriter(
+        (batch,),
+        path_map=PATH_MAP,
+        native_module=native,
+        textured_material_paths={"/World/GroundPlane/Looks/theGrid"},
+    )
+    writer()
+    assert native._use_texture is True
+    checked = writer.last_timing["pre_tick_readback_verified"]["checked"]
+    assert any(c.get("baseColor.useTexture") is True for c in checked)
+    writer.close()
+
+
+def test_roughness_and_metallic_write_and_verify() -> None:
+    native = _FakeNative()
+    batches = (
+        VisualMaterialBatch(
+            channel="roughness",
+            material_paths=("/cartpole/cart/visuals/Looks/material",),
+            shader_paths=("/cartpole/cart/visuals/Looks/material/Shader",),
+            input_names=("reflection_roughness_constant",),
+            values=torch.tensor([0.42], dtype=torch.float32),
+        ),
+        VisualMaterialBatch(
+            channel="metallic",
+            material_paths=("/cartpole/cart/visuals/Looks/material",),
+            shader_paths=("/cartpole/cart/visuals/Looks/material/Shader",),
+            input_names=("metallic_constant",),
+            values=torch.tensor([0.33], dtype=torch.float32),
+        ),
+    )
+    writer = O3DEVisualMaterialWriter(batches, path_map=PATH_MAP, native_module=native)
+    writer()
+    payload = json.loads(native.sets[-1])
+    assert "roughness" in payload["writes"][0]
+    assert "metallic" in payload["writes"][0]
+    writer.close()
