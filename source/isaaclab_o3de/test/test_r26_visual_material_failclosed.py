@@ -24,7 +24,13 @@ class _FakeNative:
         self._tick = 7
         self._color = [0.91, 0.12, 0.07, 1.0]
         self._roughness = 0.42
+        self._rough_lower = 0.0
+        self._rough_upper = 1.0
+        self._rough_use_texture = False
+        self._rough_tex_map = None
         self._metallic = 0.33
+        self._metal_use_texture = False
+        self._metal_tex_map = None
         self._use_texture = False
 
     def set_mapped_material_properties(self, descriptor: str) -> None:
@@ -35,8 +41,20 @@ class _FakeNative:
                 c = w["base_color"]
                 self._color = [float(c[0]), float(c[1]), float(c[2]), 1.0]
             if "roughness" in w:
-                self._roughness = float(w["roughness"])
+                val = float(w["roughness"])
+                # Emulate PTC-68 NativeHost: textured → bounds; else factor
+                if self._rough_use_texture and self._rough_tex_map:
+                    self._rough_lower = 0.0
+                    self._rough_upper = val
+                else:
+                    self._roughness = val
             if "metallic" in w:
+                if self._metal_use_texture and self._metal_tex_map:
+                    raise RuntimeError(
+                        "SetMappedMaterialProperties: metallic texture is bound "
+                        "(metallic.useTexture=true and metallic.textureMap valid); "
+                        "runtime metallic write fail-closed"
+                    )
                 self._metallic = float(w["metallic"])
             # emulate Native textured keep-useTexture=true when path is theGrid visual
             if w.get("path") == "/World/GroundPlane/Environment/Geometry":
@@ -57,7 +75,13 @@ class _FakeNative:
                                 "baseColor.color": self._color,
                                 "baseColor.useTexture": False,
                                 "roughness.factor": self._roughness,
+                                "roughness.lowerBound": self._rough_lower,
+                                "roughness.upperBound": self._rough_upper,
+                                "roughness.useTexture": self._rough_use_texture,
+                                "roughness.textureMap": self._rough_tex_map,
                                 "metallic.factor": self._metallic,
+                                "metallic.useTexture": self._metal_use_texture,
+                                "metallic.textureMap": self._metal_tex_map,
                             }
                         ],
                     },
@@ -70,7 +94,17 @@ class _FakeNative:
                                 "baseColor.color": self._color,
                                 "baseColor.useTexture": self._use_texture,
                                 "roughness.factor": self._roughness,
+                                "roughness.lowerBound": self._rough_lower,
+                                "roughness.upperBound": self._rough_upper,
+                                "roughness.useTexture": True if self._use_texture else self._rough_use_texture,
+                                "roughness.textureMap": (
+                                    {"asset_id": "{AA}:1", "path": "assets/dummy_roughness.png.streamingimage"}
+                                    if self._use_texture or self._rough_tex_map
+                                    else self._rough_tex_map
+                                ),
                                 "metallic.factor": self._metallic,
+                                "metallic.useTexture": self._metal_use_texture,
+                                "metallic.textureMap": self._metal_tex_map,
                             }
                         ],
                     },
@@ -171,4 +205,46 @@ def test_roughness_and_metallic_write_and_verify() -> None:
     payload = json.loads(native.sets[-1])
     assert "roughness" in payload["writes"][0]
     assert "metallic" in payload["writes"][0]
+    writer.close()
+
+
+def test_textured_roughness_uses_bounds_and_keeps_use_texture() -> None:
+    native = _FakeNative()
+    native._rough_use_texture = True
+    native._rough_tex_map = {"asset_id": "{BB}:2", "path": "assets/r.png.streamingimage"}
+    native._use_texture = True
+    batch = VisualMaterialBatch(
+        channel="roughness",
+        material_paths=("/World/GroundPlane/Looks/theGrid",),
+        shader_paths=("/World/GroundPlane/Looks/theGrid/Shader",),
+        input_names=("reflection_roughness_constant",),
+        values=torch.tensor([0.55], dtype=torch.float32),
+    )
+    writer = O3DEVisualMaterialWriter(
+        (batch,),
+        path_map=PATH_MAP,
+        native_module=native,
+        textured_material_paths={"/World/GroundPlane/Looks/theGrid"},
+    )
+    writer()
+    checked = writer.last_timing["pre_tick_readback_verified"]["checked"]
+    assert any(abs(float(c.get("roughness.upperBound", -1)) - 0.55) < 1e-6 for c in checked)
+    assert any(c.get("roughness.useTexture") is True for c in checked)
+    writer.close()
+
+
+def test_metallic_textured_fail_closed() -> None:
+    native = _FakeNative()
+    native._metal_use_texture = True
+    native._metal_tex_map = {"asset_id": "{CC}:3", "path": "assets/m.png.streamingimage"}
+    batch = VisualMaterialBatch(
+        channel="metallic",
+        material_paths=("/cartpole/cart/visuals/Looks/material",),
+        shader_paths=("/cartpole/cart/visuals/Looks/material/Shader",),
+        input_names=("metallic_constant",),
+        values=torch.tensor([0.7], dtype=torch.float32),
+    )
+    writer = O3DEVisualMaterialWriter((batch,), path_map=PATH_MAP, native_module=native)
+    with pytest.raises(RuntimeError, match="metallic texture is bound"):
+        writer()
     writer.close()

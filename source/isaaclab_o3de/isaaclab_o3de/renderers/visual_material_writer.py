@@ -11,8 +11,11 @@ Supported channels (PTC-65 / PTC-64 contract):
   interpretation remains unverified). Untextured: keep PTC-60 behavior. Textured:
   write color while keeping ``useTexture=true`` (Multiply tint×texture); never
   turn the texture off as a fake tint.
-- ``roughness`` -> ``roughness.factor``; ``metallic`` -> ``metallic.factor``.
-  Missing values are not invented.
+- ``roughness``: with roughness texture keep ``useTexture=true`` and write
+  ``roughness.lowerBound=0`` / ``roughness.upperBound=value`` (NativeHost); without
+  texture write ``roughness.factor`` only. ``metallic``: with metallic texture
+  fail closed (no factor×map); without texture write ``metallic.factor``.
+  Missing values are not invented. (PTC-68)
 
 Unsupported channels fail closed. UV constants stay on the Load path.
 ``specular_level`` is not mapped to ``specularF0.factor``.
@@ -274,15 +277,55 @@ class O3DEVisualMaterialWriter:
                         )
                     entry["baseColor.useTexture"] = use_tex
             if "roughness" in write:
-                found_r = slot.get("roughness.factor")
                 expected_r = float(write["roughness"])
-                if found_r is None or abs(float(found_r) - expected_r) > self._readback_tol:
-                    raise RuntimeError(
-                        "O3DE visual_material_writer: roughness write not visible before next Tick "
-                        f"for {key}: readback={found_r!r} expected={expected_r!r}"
-                    )
-                entry["roughness.factor"] = found_r
+                rough_use = slot.get("roughness.useTexture")
+                rough_map = slot.get("roughness.textureMap")
+                textured_rough = rough_use is True and isinstance(rough_map, dict) and bool(
+                    rough_map.get("asset_id")
+                )
+                if textured_rough:
+                    found_lo = slot.get("roughness.lowerBound")
+                    found_hi = slot.get("roughness.upperBound")
+                    if found_lo is None or abs(float(found_lo) - 0.0) > self._readback_tol:
+                        raise RuntimeError(
+                            "O3DE visual_material_writer: textured roughness lowerBound not visible "
+                            f"before next Tick for {key}: readback={found_lo!r} expected=0"
+                        )
+                    if found_hi is None or abs(float(found_hi) - expected_r) > self._readback_tol:
+                        raise RuntimeError(
+                            "O3DE visual_material_writer: textured roughness upperBound not visible "
+                            f"before next Tick for {key}: readback={found_hi!r} expected={expected_r!r}"
+                        )
+                    if rough_use is not True:
+                        raise RuntimeError(
+                            "O3DE visual_material_writer: textured roughness must keep "
+                            f"roughness.useTexture=true for {key}; readback={rough_use!r}"
+                        )
+                    entry["roughness.lowerBound"] = found_lo
+                    entry["roughness.upperBound"] = found_hi
+                    entry["roughness.useTexture"] = rough_use
+                else:
+                    found_r = slot.get("roughness.factor")
+                    if found_r is None or abs(float(found_r) - expected_r) > self._readback_tol:
+                        raise RuntimeError(
+                            "O3DE visual_material_writer: roughness write not visible before next Tick "
+                            f"for {key}: readback={found_r!r} expected={expected_r!r}"
+                        )
+                    entry["roughness.factor"] = found_r
             if "metallic" in write:
+                metal_use = slot.get("metallic.useTexture")
+                metal_map = slot.get("metallic.textureMap")
+                textured_metal = metal_use is True and isinstance(metal_map, dict) and bool(
+                    metal_map.get("asset_id")
+                )
+                if textured_metal:
+                    raise RuntimeError(
+                        "O3DE visual_material_writer: metallic texture is bound "
+                        "(metallic.useTexture=true and metallic.textureMap valid); "
+                        "runtime metallic write fail-closed — Atom MetallicInput has no "
+                        "factor×texture or bounds. Not turning useTexture off. "
+                        f"slot={key}"
+                    )
                 found_m = slot.get("metallic.factor")
                 expected_m = float(write["metallic"])
                 if found_m is None or abs(float(found_m) - expected_m) > self._readback_tol:
@@ -397,6 +440,27 @@ class O3DEVisualMaterialWriter:
         import json
 
         tick_before = self._tick_count()
+                # PTC-68: fail closed before native if any write targets a metallic-textured slot.
+        if any("metallic" in w for w in writes):
+            import json as _json_pre
+            pre = _json_pre.loads(self._native.get_mapped_materials())
+            indexed_pre = self._index_slots(pre)
+            for w in writes:
+                if "metallic" not in w:
+                    continue
+                key = (w["path"], int(w["visual_index"]), w["slot"])
+                slot = indexed_pre.get(key) or {}
+                metal_use = slot.get("metallic.useTexture")
+                metal_map = slot.get("metallic.textureMap")
+                if metal_use is True and isinstance(metal_map, dict) and bool(metal_map.get("asset_id")):
+                    raise RuntimeError(
+                        "O3DE visual_material_writer: metallic texture is bound "
+                        "(metallic.useTexture=true and metallic.textureMap valid); "
+                        "runtime metallic write fail-closed — Atom MetallicInput has no "
+                        "factor×texture or bounds. Not turning useTexture off. "
+                        f"slot={key}"
+                    )
+
         payload = {"writes": writes}
         self._native.set_mapped_material_properties(json.dumps(payload, separators=(",", ":"), allow_nan=False))
         tick_after_set = self._tick_count()
