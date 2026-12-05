@@ -678,7 +678,7 @@ def test_visualizer_only_still_builds_auto_objects_when_no_scene_is_bound() -> N
 
     def _build(*args, **kwargs):
         build_calls["n"] += 1
-        return ([{"path": "/cartpole/cart"}], [{"source": "visualizer"}])
+        return ([{"path": "/cartpole/cart"}], [{"source": "visualizer"}], {}, frozenset())
 
     viz = NativeO3DEVisualizer(
         VisualizerCfg(backend=O3DEBackendCfg(mode="native", native_auto_mapping=True, native_disable_remote_console=True))

@@ -87,7 +87,7 @@ class GenericNativeTests(unittest.TestCase):
                 bodies=[str(p.GetPath()) for p in Usd.PrimRange(root,Usd.TraverseInstanceProxies()) if p.HasAPI(UsdPhysics.RigidBodyAPI)]
                 published=["/World/envs/env_"+str(n)+p.removeprefix("/World/envs/env_0") for n in range(4) for p in bodies]
                 plan=make_clone_plan((SimpleNamespace(prim_path="/World/envs/env_{}/Robot",spawn=None),),world_prototypes=[(0,)],num_worlds=4,env_template="/World/envs/env_{}")
-                try:objects,proof=cat.build_auto_objects(SimpleNamespace(backend=SimpleNamespace(transform_paths=published)),stage,4,self.paths().project,plan)
+                try:objects,proof,_pm,_tx=cat.build_auto_objects(SimpleNamespace(backend=SimpleNamespace(transform_paths=published)),stage,4,self.paths().project,plan)
                 except cat.MappingError as exc:self.fail("referenced source composition must bind without guessing: "+str(exc))
                 self.assertEqual(len(objects),expected)
                 for entry in proof:
@@ -118,7 +118,7 @@ class GenericNativeTests(unittest.TestCase):
             stage.DefinePrim(source,"Xform");geom=UsdGeom.Mesh.Define(stage,source+"/geometry/mesh")
             geom.GetPointsAttr().Set(mesh.vertices.tolist());geom.GetFaceVertexCountsAttr().Set([3]*len(mesh.faces));geom.GetFaceVertexIndicesAttr().Set(mesh.faces.ravel().tolist());UsdPhysics.CollisionAPI.Apply(geom.GetPrim())
         published=[f"/World/envs/env_{i}/Object" for i in range(4)]
-        objects,proof=cat.build_auto_objects(SimpleNamespace(backend=SimpleNamespace(transform_paths=published)),stage,4,self.paths().project,plan)
+        objects,proof,_pm,_tx=cat.build_auto_objects(SimpleNamespace(backend=SimpleNamespace(transform_paths=published)),stage,4,self.paths().project,plan)
         self.assertEqual(len(objects),4);self.assertTrue(all(len(o["visuals"])==1 for o in objects))
         self.assertTrue(all(v["geometry_verified"] for p in proof for v in p["visuals"]))
         self.assertEqual([p["source_path"] for p in proof],[sources[int(i)] for i in plan.topology.world_prototype_layout])
@@ -177,7 +177,7 @@ class GenericNativeTests(unittest.TestCase):
         suffixes=[match(p,"/World/envs/env_{}").suffix for p in bodies]
         published=[f"/World/envs/env_{n}"+s for n in range(4) for s in suffixes]
         provider=SimpleNamespace(backend=SimpleNamespace(transform_paths=published))
-        objects,proof=catalog.build_auto_objects(provider,stage,4,paths.project,plan)
+        objects,proof,_pm,_tx=catalog.build_auto_objects(provider,stage,4,paths.project,plan)
         self.assertEqual(len(objects),12);self.assertEqual([x["path"] for x in objects],published)
         self.assertEqual(len(proof),12)
         for item in proof:

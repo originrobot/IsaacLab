@@ -975,7 +975,8 @@ class O3DERenderer(BaseRenderer):
         if not isinstance(cfg, O3DERendererCfg):
             raise TypeError(f"O3DERenderer requires O3DERendererCfg, got {type(cfg).__name__}")
         cfg.validate_config()
-        reject_visual_material_usage(sim, context, entry="O3DERenderer.__init__")
+        # PTC-60: construction no longer rejects VisualMaterial on sight. Path map +
+        # writer fail-closed semantics are installed before finalize_consumers.
         super().__init__(cfg, sim=sim)
         self.cfg: O3DERendererCfg = cfg
         self._context = context
@@ -1006,6 +1007,8 @@ class O3DERenderer(BaseRenderer):
         self._scene_binding: Any | None = None
         self._mapping_proof: list[dict[str, Any]] | None = None
         self._robot_mapping: Any | None = None
+        self._visual_material_atom_targets: dict[str, tuple] = {}
+        self._visual_material_textured_paths: frozenset[str] = frozenset()
         self._segmentation_tables: dict[str, Any] | None = None
         self._written_to_instance: dict[int, int] | None = None
         self._written_to_semantic: dict[int, int] | None = None
@@ -1580,10 +1583,7 @@ class O3DERenderer(BaseRenderer):
         self._require_live()
         if int(num_envs) <= 0:
             self._fail(f"prepare_stage received non-positive num_envs={num_envs}")
-        try:
-            reject_visual_material_usage(stage, self._sim, self._context, entry="prepare_stage")
-        except ValueError as exc:
-            self._fail(str(exc))
+        # PTC-60: prepare_stage no longer rejects VisualMaterial up front.
         self._stage = stage
         self._prepared_num_envs = int(num_envs)
         if self._context is None:
@@ -1622,8 +1622,14 @@ class O3DERenderer(BaseRenderer):
         from isaaclab_o3de.native.provider import NativeSceneBinding
 
         try:
-            objects, proof = build_auto_objects(provider, stage, num_envs, self._project_root(), plan)
+            objects, proof, path_map, textured = build_auto_objects(
+                provider, stage, num_envs, self._project_root(), plan
+            )
             binding = NativeSceneBinding(provider, objects)
+            self._visual_material_atom_targets = {
+                str(key): tuple(value) for key, value in dict(path_map or {}).items()
+            }
+            self._visual_material_textured_paths = frozenset(str(x) for x in (textured or ()))
         except Exception as exc:  # noqa: BLE001
             self._fail(f"failed to build official mapped scene: {type(exc).__name__}: {exc}")
         ctx = self._ensure_context()
@@ -2764,6 +2770,54 @@ class O3DERenderer(BaseRenderer):
         self._written_to_instance = None
         self._written_to_semantic = None
         self._segmentation_camera_info = {}
+        if mapping is not None:
+            from isaaclab_o3de.renderers.visual_material_writer import build_visual_material_atom_targets
+            from isaaclab_o3de.scene_import.native_material_payload import material_map
+
+            self._visual_material_atom_targets = build_visual_material_atom_targets(mapping)
+            textured = {
+                spec.path
+                for spec in material_map(mapping).values()
+                if getattr(spec, "base_color_texture", None)
+            }
+            self._visual_material_textured_paths = frozenset(textured)
+
+    @property
+    def visual_material_writer(self):
+        """Return the Host-thread VisualMaterial writer factory (PTC-60 first cut)."""
+        from isaaclab_o3de.renderers.visual_material_writer import O3DEVisualMaterialWriter
+
+        targets = dict(self._visual_material_atom_targets)
+        textured = frozenset(self._visual_material_textured_paths)
+        renderer = self
+
+        def factory(batches):
+            ctx = renderer._ensure_context()
+            native = ctx.native_module() if hasattr(ctx, "native_module") else None
+            if native is None:
+                raise RuntimeError("O3DERenderer visual_material_writer: Native Host module is unavailable")
+            if not targets:
+                if batches:
+                    raise RuntimeError(
+                        "O3DERenderer visual_material_writer: material_paths->Atom path map is empty; "
+                        "bind_robot_mapping / prepare_stage LoadMappedScene must install it before finalize"
+                    )
+                writer = O3DEVisualMaterialWriter.__new__(O3DEVisualMaterialWriter)
+                writer._native = native
+                writer._path_map = {}
+                writer._textured = textured
+                writer._batches = {}
+                writer._color_plan = []
+                writer._closed = False
+                return writer
+            return O3DEVisualMaterialWriter(
+                batches,
+                path_map=targets,
+                native_module=native,
+                textured_material_paths=textured,
+            )
+
+        return factory
 
     def _ensure_segmentation_maps(self, data: O3DERenderData) -> None:
         """Build written_id maps from the live Native table and a bound RobotMapping."""
@@ -3134,6 +3188,8 @@ class O3DERenderer(BaseRenderer):
         self._scene_binding = None
         self._mapping_proof = None
         self._robot_mapping = None
+        self._visual_material_atom_targets = {}
+        self._visual_material_textured_paths = frozenset()
         self._segmentation_tables = None
         self._written_to_instance = None
         self._written_to_semantic = None

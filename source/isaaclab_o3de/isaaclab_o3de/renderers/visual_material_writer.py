@@ -1,0 +1,221 @@
+# Copyright (c) Contributors to the Open 3D Engine Project.
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""O3DE Host-thread VisualMaterial writer (PTC-60 first cut).
+
+Maps VisualMaterialBatch.material_paths (USD material paths) onto already-loaded
+Atom material instances via a RobotMapping-derived path table, then writes
+supported numeric channels through NativeHost.set_mapped_material_properties.
+
+First cut supports only untextured ``color`` -> Atom ``baseColor.color`` (linear RGB
+as provided; Atom linear interpretation remains unverified). Unsupported channels
+and textured color targets fail closed. UV constants stay on the Load path.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
+
+if TYPE_CHECKING:
+    from isaaclab.renderers.base_renderer import VisualMaterialBatch
+    from isaaclab_o3de.scene_import.robot_mapping import RobotMapping
+
+SUPPORTED_CHANNELS = frozenset({"color"})
+# Channels that must fail if present in a batch (not silently skipped).
+EXPLICITLY_UNSUPPORTED_CHANNELS = frozenset(
+    {
+        "specular",
+        "specular_level",
+        "roughness",
+        "metallic",
+        "emissive_color",
+        "emissive_intensity",
+        "opacity",
+        "uv_scale",
+        "uv_offset",
+        "uv_rotate",
+        "ior",
+    }
+)
+
+
+@dataclass(frozen=True)
+class AtomMaterialTarget:
+    """One already-loaded Atom material slot addressable by NativeHost."""
+
+    path: str
+    visual_index: int
+    slot: str
+
+
+def build_visual_material_atom_targets(mapping: "RobotMapping") -> dict[str, tuple[AtomMaterialTarget, ...]]:
+    """Join MaterialSpec.path / VisualSpec.material to Native (path, visual_index, slot).
+
+    Session-harness descriptors use ``visual.prim_path`` as the mapped object path
+    with ``visual_index`` ordered among VisualSpecs that share that prim_path.
+    """
+    from isaaclab_o3de.scene_import import robot_mapping as rm
+    from isaaclab_o3de.scene_import.native_material_payload import iter_visual_specs
+
+    by_prim: dict[str, list] = {}
+    for visual in iter_visual_specs(mapping):
+        prim = visual.prim_path
+        if not prim:
+            continue
+        by_prim.setdefault(prim, []).append(visual)
+
+    targets: dict[str, list[AtomMaterialTarget]] = {}
+    for prim_path, visuals in by_prim.items():
+        for visual_index, visual in enumerate(visuals):
+            slots: list[tuple[str, str]] = []
+            if visual.material:
+                slots.append((rm.MESH_MATERIAL_SLOT, visual.material))
+            for subset_name, mat_path in visual.subset_materials:
+                slots.append((f"{rm.SUBSET_SLOT_PREFIX}{subset_name}", mat_path))
+            for slot, mat_path in slots:
+                targets.setdefault(mat_path, []).append(
+                    AtomMaterialTarget(path=prim_path, visual_index=int(visual_index), slot=slot)
+                )
+    return {key: tuple(value) for key, value in targets.items()}
+
+
+def _as_cpu_indices(values: Any) -> list[int]:
+    """Accept None (full range marker), torch/wp/numpy arrays, or sequences of ints."""
+    if values is None:
+        return []
+    if hasattr(values, "numpy"):
+        try:
+            import numpy as np
+
+            arr = values.numpy()
+            return [int(x) for x in np.asarray(arr).reshape(-1).tolist()]
+        except Exception:
+            pass
+    if hasattr(values, "tolist"):
+        flat = values.tolist()
+        if isinstance(flat, list):
+            out: list[int] = []
+            for item in flat:
+                if isinstance(item, list):
+                    out.extend(int(x) for x in item)
+                else:
+                    out.append(int(item))
+            return out
+    if isinstance(values, (list, tuple)):
+        return [int(x) for x in values]
+    raise TypeError(f"unsupported index container type: {type(values)!r}")
+
+
+class O3DEVisualMaterialWriter:
+    """Write supported VisualMaterialBatch channels to loaded Atom instances on the Host thread."""
+
+    def __init__(
+        self,
+        batches: tuple["VisualMaterialBatch", ...],
+        *,
+        path_map: Mapping[str, Sequence[AtomMaterialTarget]],
+        native_module: Any,
+        textured_material_paths: frozenset[str] | set[str] | None = None,
+    ) -> None:
+        if native_module is None:
+            raise RuntimeError("O3DEVisualMaterialWriter requires a live Native Host module")
+        if not hasattr(native_module, "set_mapped_material_properties"):
+            raise RuntimeError(
+                "Native Host is missing set_mapped_material_properties; refusing to pretend writes succeed"
+            )
+        if not path_map:
+            raise RuntimeError(
+                "visual_material path map is empty; material_paths cannot be resolved to Atom instances"
+            )
+        self._native = native_module
+        self._path_map = {str(k): tuple(v) for k, v in path_map.items()}
+        self._textured = frozenset(textured_material_paths or ())
+        self._batches = {batch.channel: batch for batch in batches}
+        self._closed = False
+
+        for channel, batch in self._batches.items():
+            if channel in EXPLICITLY_UNSUPPORTED_CHANNELS or channel not in SUPPORTED_CHANNELS:
+                raise ValueError(
+                    f"O3DE visual_material_writer does not support channel {channel!r}; "
+                    "failing closed rather than silently ignoring the batch"
+                )
+            for material_path in batch.material_paths:
+                if material_path not in self._path_map:
+                    raise ValueError(
+                        f"material_path {material_path!r} is not in the Atom path map after LoadMappedScene; "
+                        "refusing to guess a target instance"
+                    )
+                if channel == "color" and material_path in self._textured:
+                    raise ValueError(
+                        f"material_path {material_path!r} has a diffuse/base_color texture; "
+                        "first-cut color writer does not approximate diffuse_tint and fails closed"
+                    )
+
+        # Resolve full-sync write plan once (path, visual_index, slot, material_row).
+        self._color_plan: list[tuple[AtomMaterialTarget, int]] = []
+        color = self._batches.get("color")
+        if color is not None:
+            for row, material_path in enumerate(color.material_paths):
+                for target in self._path_map[material_path]:
+                    self._color_plan.append((target, row))
+
+    def __call__(self, material_offsets: dict[str, Any] | None = None, env_ids: Any | None = None) -> None:
+        if self._closed:
+            raise RuntimeError("O3DEVisualMaterialWriter.close() already called")
+        # env_ids select per-env material rows when materials are per-environment.
+        # First cut applies the selected material rows; env dimension is folded into material_paths.
+        if material_offsets is None:
+            selected_channels = set(self._batches)
+            row_filter: dict[str, set[int] | None] = {channel: None for channel in selected_channels}
+        else:
+            selected_channels = set(material_offsets)
+            row_filter = {}
+            for channel, offsets in material_offsets.items():
+                if channel not in self._batches:
+                    raise ValueError(f"material_offsets refers to unknown channel {channel!r}")
+                idxs = _as_cpu_indices(offsets)
+                row_filter[channel] = set(idxs)
+            # Unsupported channel keys in offsets must also fail.
+            for channel in selected_channels:
+                if channel not in SUPPORTED_CHANNELS or channel in EXPLICITLY_UNSUPPORTED_CHANNELS:
+                    raise ValueError(
+                        f"O3DE visual_material_writer does not support channel {channel!r}; failing closed"
+                    )
+
+        writes: list[dict[str, Any]] = []
+        if "color" in selected_channels:
+            batch = self._batches["color"]
+            allowed = row_filter.get("color")
+            # values shape: [num_materials, 3] (or with env already expanded into material_paths)
+            values = batch.values.detach().cpu().tolist()
+            for target, row in self._color_plan:
+                if allowed is not None and row not in allowed:
+                    continue
+                rgb = values[row]
+                if not isinstance(rgb, (list, tuple)) or len(rgb) < 3:
+                    raise ValueError(f"color row {row} must be an RGB triple, got {rgb!r}")
+                writes.append(
+                    {
+                        "path": target.path,
+                        "visual_index": target.visual_index,
+                        "slot": target.slot,
+                        "base_color": [float(rgb[0]), float(rgb[1]), float(rgb[2])],
+                    }
+                )
+
+        if not writes:
+            # Full sync with only unsupported channels already rejected at init.
+            # Partial sync that selects zero rows is a no-op success.
+            return
+
+        payload = {"writes": writes}
+        import json
+
+        self._native.set_mapped_material_properties(json.dumps(payload, separators=(",", ":"), allow_nan=False))
+
+    def close(self) -> None:
+        self._closed = True
+        self._native = None
+        self._path_map = {}
+        self._batches = {}
+        self._color_plan = []

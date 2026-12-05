@@ -200,4 +200,12 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
         visuals,evidence=bound[r.source_path]
         objects.append(dict(path=path,visuals=visuals));proof.append(dict(path=path,source_path=r.source_path,source_root=r.source_root,env_id=r.env_id,visuals=evidence))
     if {x["path"] for x in objects}!=set(paths):raise MappingError("incomplete provider mapping")
-    return objects,proof
+    from isaaclab_o3de.renderers.visual_material_writer import build_visual_material_atom_targets
+    path_map={}; textured=set()
+    for mapping in mapping_by_manifest.values():
+        for key, vals in build_visual_material_atom_targets(mapping).items():
+            path_map.setdefault(key, []); path_map[key].extend(vals)
+        for mat in mapping.materials:
+            if getattr(mat, 'base_color_texture', None):
+                textured.add(mat.path)
+    return objects, proof, path_map, frozenset(textured)

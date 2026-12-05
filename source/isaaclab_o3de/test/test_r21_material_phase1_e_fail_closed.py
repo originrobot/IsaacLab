@@ -160,7 +160,7 @@ def test_preview_surface_spawner_is_not_treated_as_visual_material_asset():
     reject_visual_material_usage(scene, entry="test")
     renderer = O3DERenderer(O3DERendererCfg(), sim=_FakeSimulation(scene=scene), context=_FakeNativeContext())
     renderer.prepare_stage(None, 1)
-    assert renderer.visual_material_writer is None
+    assert renderer.visual_material_writer is not None
     renderer.close()
 
 
@@ -189,14 +189,14 @@ def test_randomize_visual_material_term_is_rejected():
 
 def test_finalize_consumers_fails_closed_when_o3de_renderer_sees_visual_material():
     renderer = O3DERenderer(O3DERendererCfg(), sim=_FakeSimulation(), context=_FakeNativeContext())
-    assert renderer.visual_material_writer is None
+    assert renderer.visual_material_writer is not None
     context = RenderContext([(renderer.cfg, renderer)])
     context.register_visual_material(SimpleNamespace(channels=("color",)))
     with pytest.raises(ValueError, match=_VISUAL_MATERIAL) as caught:
         context.finalize_consumers([])
     assert "registered VisualMaterial" in str(caught.value)
     assert context._consumers_finalized is False
-    assert renderer.visual_material_writer is None
+    assert renderer.visual_material_writer is not None
     renderer.close()
 
 
@@ -218,6 +218,6 @@ def test_finalize_consumers_without_o3de_renderer_does_not_use_o3de_reject():
 
 def test_visual_material_writer_stays_none_on_o3de_renderer():
     renderer = O3DERenderer(O3DERendererCfg(), sim=_FakeSimulation(), context=_FakeNativeContext())
-    assert "visual_material_writer" not in type(renderer).__dict__
-    assert renderer.visual_material_writer is None
+    assert "visual_material_writer" in type(renderer).__dict__
+    assert renderer.visual_material_writer is not None
     renderer.close()

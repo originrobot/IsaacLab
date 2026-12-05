@@ -79,7 +79,7 @@ class NativeO3DEVisualizer(BaseVisualizer):
                     from isaaclab_o3de.native.asset_catalog import build_auto_objects
                     project=Path(backend.o3de_project_path or DEFAULT_PROJECT)
                     provider=sim.get_scene_data_provider()
-                    objects,self.mapping_proof=build_auto_objects(provider,sim.stage,provider.num_envs,project,sim.get_clone_plan())
+                    objects,self.mapping_proof,_path_map,_textured=build_auto_objects(provider,sim.stage,provider.num_envs,project,sim.get_clone_plan())
                 elif backend.native_mapping_path:
                     from .clone_source_visuals import build_objects
 

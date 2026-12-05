@@ -286,20 +286,20 @@ def collect_visual_material_reasons(root: object, *, path: str = "$") -> list[st
 
 
 def reject_visual_material_usage(*roots: object, entry: str) -> None:
-    """Fail-closed when a VisualMaterial asset, batch, or randomizer is visible.
+    """Fail-closed when VisualMaterial is visible but no O3DE writer can serve it.
 
     Static spawner PreviewSurfaceCfg / MdlFileCfg (sim.spawners.materials) are
-    not rejected: official Cartpole meshes use those. This does not implement
-    visual_material_writer; writer stays None and this refusal replaces the
-    official finalize_consumers silent skip.
+    not rejected: official Cartpole meshes use those. After PTC-60, finalize
+    skips this refusal when every O3DE consumer exposes visual_material_writer;
+    the writer itself fails closed on unsupported channels or unresolved paths.
     """
     reasons: list[str] = []
     for index, root in enumerate(roots):
         reasons.extend(collect_visual_material_reasons(root, path=f"$[{index}]"))
     if reasons:
         raise ValueError(
-            "VisualMaterial is not supported by O3DERenderer in Phase 1 "
-            f"({entry}): {'; '.join(reasons)}. visual_material_writer remains None; "
+            "VisualMaterial requires an O3DE visual_material_writer "
+            f"({entry}): {'; '.join(reasons)}. "
             "refusing to start rather than silently skip writes."
         )
 
@@ -338,8 +338,11 @@ def _install_o3de_visual_material_finalize_hook() -> None:
             consumers.extend(renderer for _cfg, renderer in entries)
         except Exception:  # noqa: BLE001
             pass
-        if any(_consumer_is_o3de_renderer(consumer) for consumer in consumers):
-            reject_visual_material_usage(self, *consumers, entry="finalize_consumers")
+        o3de_consumers = [c for c in consumers if _consumer_is_o3de_renderer(c)]
+        if o3de_consumers:
+            # PTC-60: allow finalize when every O3DE consumer exposes a writer factory.
+            if any(getattr(c, "visual_material_writer", None) is None for c in o3de_consumers):
+                reject_visual_material_usage(self, *consumers, entry="finalize_consumers")
         return original(self, visualizers, rebuild=rebuild)
 
     finalize_consumers._o3de_m05_wrapped = True  # type: ignore[attr-defined]
