@@ -28,7 +28,15 @@ from isaaclab_o3de.bridge.state_publisher import build_visual_payload
 from isaaclab_o3de.scene_import import robot_mapping
 
 ALLOWED_MATERIAL_KEYS = frozenset(
-    {"slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture"}
+    {
+        "slot",
+        "base_color",
+        "roughness",
+        "metallic",
+        "base_color_texture",
+        "roughness_texture",
+        "uv_scale",
+    }
 )
 CARTPOLE_MAPPING = Path(
     r"C:\Users\cloud.jin\Workspace\IsaacLabO3DEProject-ptc17\mappings_v2.7\cartpole.json"
@@ -144,7 +152,7 @@ def validate_native_materials(value: Any) -> list[dict]:
         if not isinstance(entry, dict) or entry.keys() - ALLOWED_MATERIAL_KEYS:
             raise ValueError(
                 "materials entry must contain only slot, base_color, roughness, metallic, "
-                "base_color_texture, roughness_texture"
+                "base_color_texture, roughness_texture, uv_scale"
             )
         slot = entry.get("slot")
         if not isinstance(slot, str) or not slot:
@@ -165,6 +173,17 @@ def validate_native_materials(value: Any) -> list[dict]:
                 if not isinstance(value, str) or not value:
                     raise ValueError(f"{texture_key} must be a non-empty string")
                 cleaned[texture_key] = value
+        if "uv_scale" in entry:
+            uv_scale = entry["uv_scale"]
+            if (
+                not isinstance(uv_scale, (list, tuple))
+                or len(uv_scale) != 2
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in uv_scale)
+            ):
+                raise ValueError("materials entry uv_scale must be a length-2 numeric array")
+            if any(not math.isfinite(float(v)) for v in uv_scale):
+                raise ValueError("materials entry uv_scale values must be finite")
+            cleaned["uv_scale"] = [float(uv_scale[0]), float(uv_scale[1])]
         out.append(cleaned)
     return out
 

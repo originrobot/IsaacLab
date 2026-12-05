@@ -497,8 +497,9 @@ def build_visual_payload(
     for objects and in world space for statics), and ``materials``: one entry per material slot
     of the mesh that has a material, with the Atom StandardPBR values to apply (``base_color``
     premultiplied with the OmniPBR tint and clamped to [0, 1], ``roughness``, ``metallic``, and
-    authored ``base_color_texture`` / ``roughness_texture`` paths; a value the material does not
-    author is omitted, keeping the mesh default). A declared texture whose file is not on disk
+    authored ``base_color_texture`` / ``roughness_texture`` paths, and authored ``uv_scale``;
+    a value the material does not author is omitted, keeping the mesh default). A declared
+    texture whose file is not on disk
     raises :class:`~isaaclab_o3de.scene_import.robot_mapping.SceneError` instead of emitting a
     color-only entry. Presence of a texture does not omit ``base_color``.
 
@@ -547,6 +548,9 @@ def build_visual_payload(
                     f"{authored!r} but the file is not at {resolved}."
                 )
             entry[texture_key] = authored
+        if material.uv_scale is not None:
+            # Mapping-authored tiling only. Do not invent uv_scale for materials that omit it.
+            entry["uv_scale"] = [float(material.uv_scale[0]), float(material.uv_scale[1])]
         if len(entry) > 1:
             slot_materials.append(entry)
     return {

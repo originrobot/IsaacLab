@@ -248,6 +248,7 @@ def test_declared_texture_missing_file_fails_and_is_not_color_only():
 def test_validate_native_materials_accepts_optional_texture_fields_and_rejects_unknown():
     assert "base_color_texture" in ALLOWED_MATERIAL_KEYS
     assert "roughness_texture" in ALLOWED_MATERIAL_KEYS
+    assert "uv_scale" in ALLOWED_MATERIAL_KEYS
     assert "texture" not in ALLOWED_MATERIAL_KEYS
     cleaned = validate_native_materials(
         [
@@ -304,7 +305,7 @@ def test_nativehost_parse_accepts_optional_texture_fields():
     region = source.split("bool ParseMaterialOverrides(", 1)[1].split("bool SafeProduct(", 1)[0]
     assert '"base_color_texture"' in region
     assert '"roughness_texture"' in region
-    assert '{ "slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture" }' in region
+    assert '{ "slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture", "uv_scale" }' in region
     assert "textureMap" not in region
     assert "useTexture" not in region
     header_text = header.read_text(encoding="utf-8")

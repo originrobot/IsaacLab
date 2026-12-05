@@ -55,7 +55,8 @@ placeholder boxes with real meshes exported by the USD→glTF kit (``manifest_ve
   ``"subset:<GeomSubset name>"``). Audit fields the kit writes are accepted and ignored.
 - ``materials``: USD material path → parameters. ``base_color`` (premultiplied with
   ``base_color_tint``), ``roughness``, and ``metallic`` are applied. Authored
-  ``base_color_texture`` and ``roughness_texture`` (project-relative paths) are stored and
+  ``base_color_texture`` and ``roughness_texture`` (project-relative paths) and ``uv_scale``
+  (``[U, V]`` tiling constants) are stored and
   included in the visual payload; a declared path whose file is missing fails closed instead of
   emitting a color-only payload. Binding ``textureMap`` / ``useTexture`` is a later step. Every
   other key remains unparsed (kit v2.4 texture values are project-relative paths).
@@ -318,9 +319,18 @@ class MaterialSpec:
     roughness_texture: str | None = None
     """Exported ``roughness_texture`` path as authored in the mapping, or ``None`` if omitted."""
 
+    uv_scale: tuple[float, float] | None = None
+    """Exported ``uv_scale`` ``[U, V]`` tiling constants, or ``None`` if the mapping omitted them.
+
+    Written to Atom ``uv.tileU`` / ``uv.tileV``. Materials without this key must not receive
+    invented defaults. ``project_uvw`` is intentionally not modeled: its equivalence with
+    Atom UV generation is unverified, so the payload ignores it rather than pretending
+    equivalence.
+    """
+
     def __post_init__(self) -> None:
         """Coerce vector inputs (lists from JSON) to tuples so specs stay hashable."""
-        for field_name in ("base_color", "base_color_tint"):
+        for field_name in ("base_color", "base_color_tint", "uv_scale"):
             value = getattr(self, field_name)
             if value is not None:
                 object.__setattr__(self, field_name, tuple(value))
@@ -964,6 +974,11 @@ def _parse_material(key: Any, data: Any, path: str) -> MaterialSpec:
         metallic=optional_number("metallic"),
         base_color_texture=optional_texture("base_color_texture"),
         roughness_texture=optional_texture("roughness_texture"),
+        uv_scale=(
+            None
+            if material.get("uv_scale") is None
+            else tuple(_parse_vec(material.get("uv_scale"), f"{path}.uv_scale", length=2))  # type: ignore[arg-type]
+        ),
     )
 
 

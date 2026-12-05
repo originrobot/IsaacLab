@@ -263,7 +263,7 @@ def test_parse_native_scene_source_allows_optional_materials_and_does_not_call_t
     assert '"product", "position", "quaternion", "scale", "materials"' in parse or (
         '{"product", "position", "quaternion", "scale", "materials"}' in parse
     )
-    assert '"slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture"' in region
+    assert '"slot", "base_color", "roughness", "metallic", "base_color_texture", "roughness_texture", "uv_scale"' in region
     assert "TryApplyMaterials" not in region
     assert "MaterialOverrideSpec" in region
     # Application / read-back belong to step D / PTC-50 and must not sneak into this parse-only change.
