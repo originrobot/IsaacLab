@@ -1,6 +1,6 @@
 # Copyright (c) Contributors to the Open 3D Engine Project.
 # SPDX-License-Identifier: Apache-2.0 OR MIT
-"""O3DE Host-thread VisualMaterial writer (PTC-60 first cut).
+"""O3DE Host-thread VisualMaterial writer (PTC-60/61).
 
 Maps VisualMaterialBatch.material_paths (USD material paths) onto already-loaded
 Atom material instances via a RobotMapping-derived path table, then writes
@@ -9,6 +9,12 @@ supported numeric channels through NativeHost.set_mapped_material_properties.
 First cut supports only untextured ``color`` -> Atom ``baseColor.color`` (linear RGB
 as provided; Atom linear interpretation remains unverified). Unsupported channels
 and textured color targets fail closed. UV constants stay on the Load path.
+
+PTC-61 timing: ``set_mapped_material_properties`` is Host-thread synchronous
+(Native SetPropertyValue + immediate property get). The writer verifies color
+writes via ``get_mapped_materials`` before returning, without requiring an
+offscreen Tick / read_output. If that pre-Tick readback does not match, it
+fails closed rather than claiming the material was updated.
 """
 
 from __future__ import annotations
@@ -106,6 +112,31 @@ def _as_cpu_indices(values: Any) -> list[int]:
     raise TypeError(f"unsupported index container type: {type(values)!r}")
 
 
+def _color_close(actual: Any, expected: Sequence[float], *, tol: float = 1.0e-3) -> bool:
+    if actual is None:
+        return False
+    if not isinstance(actual, (list, tuple)) or len(actual) < 3:
+        return False
+    return all(abs(float(a) - float(b)) <= tol for a, b in zip(actual[:3], expected[:3], strict=True))
+
+
+def index_mapped_base_colors(materials_json: Mapping[str, Any]) -> dict[tuple[str, int, str], list[float] | None]:
+    """Index get_mapped_materials visuals by (path, visual_index, slot) -> baseColor.color."""
+    out: dict[tuple[str, int, str], list[float] | None] = {}
+    for visual in materials_json.get("visuals", []) or []:
+        path = visual.get("path")
+        if not isinstance(path, str):
+            continue
+        visual_index = int(visual.get("visual_index", 0))
+        for slot in visual.get("slots", []) or []:
+            name = slot.get("slot")
+            if not isinstance(name, str):
+                continue
+            color = slot.get("baseColor.color")
+            out[(path, visual_index, name)] = list(color) if isinstance(color, (list, tuple)) else None
+    return out
+
+
 class O3DEVisualMaterialWriter:
     """Write supported VisualMaterialBatch channels to loaded Atom instances on the Host thread."""
 
@@ -116,12 +147,18 @@ class O3DEVisualMaterialWriter:
         path_map: Mapping[str, Sequence[AtomMaterialTarget]],
         native_module: Any,
         textured_material_paths: frozenset[str] | set[str] | None = None,
+        verify_before_return: bool = True,
+        readback_tol: float = 1.0e-3,
     ) -> None:
         if native_module is None:
             raise RuntimeError("O3DEVisualMaterialWriter requires a live Native Host module")
         if not hasattr(native_module, "set_mapped_material_properties"):
             raise RuntimeError(
                 "Native Host is missing set_mapped_material_properties; refusing to pretend writes succeed"
+            )
+        if verify_before_return and not hasattr(native_module, "get_mapped_materials"):
+            raise RuntimeError(
+                "Native Host is missing get_mapped_materials; cannot prove writes before next Tick/read_output"
             )
         if not path_map:
             raise RuntimeError(
@@ -132,6 +169,9 @@ class O3DEVisualMaterialWriter:
         self._textured = frozenset(textured_material_paths or ())
         self._batches = {batch.channel: batch for batch in batches}
         self._closed = False
+        self._verify_before_return = bool(verify_before_return)
+        self._readback_tol = float(readback_tol)
+        self.last_timing: dict[str, Any] | None = None
 
         for channel, batch in self._batches.items():
             if channel in EXPLICITLY_UNSUPPORTED_CHANNELS or channel not in SUPPORTED_CHANNELS:
@@ -158,6 +198,42 @@ class O3DEVisualMaterialWriter:
             for row, material_path in enumerate(color.material_paths):
                 for target in self._path_map[material_path]:
                     self._color_plan.append((target, row))
+
+    def _tick_count(self) -> int | None:
+        if not hasattr(self._native, "tick_count"):
+            return None
+        try:
+            return int(self._native.tick_count())
+        except Exception:
+            return None
+
+    def _verify_color_writes_before_next_tick(self, writes: list[dict[str, Any]]) -> dict[str, Any]:
+        """Prove Atom already holds the written colors without requiring an offscreen Tick."""
+        import json
+
+        raw = self._native.get_mapped_materials()
+        data = json.loads(raw)
+        indexed = index_mapped_base_colors(data)
+        checked = []
+        for write in writes:
+            key = (write["path"], int(write["visual_index"]), write["slot"])
+            found = indexed.get(key)
+            expected = write["base_color"]
+            if not _color_close(found, expected, tol=self._readback_tol):
+                raise RuntimeError(
+                    "O3DE visual_material_writer: color write is not visible on Atom via "
+                    f"get_mapped_materials before the next Tick/read_output for {key}: "
+                    f"readback={found!r} expected={expected!r}. Failing closed rather than "
+                    "claiming the material was updated."
+                )
+            checked.append({"key": list(key), "readback": found, "expected": list(expected)})
+        return {
+            "verified_via": "get_mapped_materials",
+            "required_tick_for_property_visibility": False,
+            "checked": checked,
+            "source": data.get("source"),
+            "generation": data.get("generation"),
+        }
 
     def __call__(self, material_offsets: dict[str, Any] | None = None, env_ids: Any | None = None) -> None:
         if self._closed:
@@ -206,12 +282,35 @@ class O3DEVisualMaterialWriter:
         if not writes:
             # Full sync with only unsupported channels already rejected at init.
             # Partial sync that selects zero rows is a no-op success.
+            self.last_timing = {
+                "writes": 0,
+                "tick_count_before": self._tick_count(),
+                "tick_count_after_set": self._tick_count(),
+                "pre_tick_readback_verified": None,
+            }
             return
 
-        payload = {"writes": writes}
         import json
 
+        tick_before = self._tick_count()
+        payload = {"writes": writes}
         self._native.set_mapped_material_properties(json.dumps(payload, separators=(",", ":"), allow_nan=False))
+        tick_after_set = self._tick_count()
+
+        verify_info = None
+        if self._verify_before_return:
+            verify_info = self._verify_color_writes_before_next_tick(writes)
+        tick_after_verify = self._tick_count()
+
+        self.last_timing = {
+            "writes": len(writes),
+            "tick_count_before": tick_before,
+            "tick_count_after_set": tick_after_set,
+            "tick_count_after_verify": tick_after_verify,
+            "writer_did_not_require_tick_for_visibility": True,
+            "pre_tick_readback_verified": verify_info,
+            "note_zh": "属性在 set_mapped 返回后即可经 get_mapped_materials 读到；不等待下一次离屏 Tick/read_output。",
+        }
 
     def close(self) -> None:
         self._closed = True
