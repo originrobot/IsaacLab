@@ -367,6 +367,16 @@ class RenderContext:
             groups.setdefault(id(renderer), (renderer, []))[1].append((render_data, camera_data))
 
         for renderer, cameras in groups.values():
+            # PTC-73: push already-buffered world pose/intrinsics into the renderer after
+            # shared scene sync (transforms/geometries) and before render. This is not
+            # Camera._update_poses / update_latest_camera_pose (no view pull).
+            for render_data, camera_data in cameras:
+                renderer.update_camera(
+                    render_data,
+                    camera_data.pos_w,
+                    camera_data.quat_w_world,
+                    camera_data.intrinsic_matrices,
+                )
             renderer.render_batch([render_data for render_data, _ in cameras])
             for render_data, camera_data in cameras:
                 renderer.read_output(render_data, camera_data)
