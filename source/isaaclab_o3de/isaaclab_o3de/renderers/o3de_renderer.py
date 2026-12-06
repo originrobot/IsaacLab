@@ -3420,6 +3420,34 @@ class O3DERenderer(BaseRenderer):
 
         return factory
 
+    def upload_and_bind_mapped_material_texture(
+        self,
+        path: str,
+        visual_index: int,
+        slot: str,
+        texture_slot: str,
+        pixels,
+    ) -> None:
+        """PTC-74 product entry: upload CPU pixels and bind to a mapped material texture slot.
+
+        Frozen name: ``upload_and_bind_mapped_material_texture``.
+        Supported ``texture_slot``: ``base_color``, ``roughness``.
+        Not part of the official VisualMaterial runtime channel table.
+        Must run on the Host thread before the next offscreen ``read_output``.
+        """
+        ctx = self._ensure_context()
+        if not hasattr(ctx, "upload_and_bind_mapped_material_texture"):
+            raise RuntimeError(
+                "O3DENativeContext is missing upload_and_bind_mapped_material_texture"
+            )
+        ctx.upload_and_bind_mapped_material_texture(
+            path=path,
+            visual_index=int(visual_index),
+            slot=slot,
+            texture_slot=texture_slot,
+            pixels=pixels,
+        )
+
     def _ensure_segmentation_maps(self, data: O3DERenderData) -> None:
         """Build written_id maps from the live Native table and a bound RobotMapping."""
         if (

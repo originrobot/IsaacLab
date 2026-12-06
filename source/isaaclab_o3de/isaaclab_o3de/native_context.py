@@ -790,6 +790,46 @@ class O3DENativeContext:
         return data
 
 
+
+    def upload_and_bind_mapped_material_texture(
+        self,
+        path: str,
+        visual_index: int,
+        slot: str,
+        texture_slot: str,
+        pixels,
+    ) -> None:
+        """PTC-74: upload uint8 HxWxC (or HxW) pixels and bind to a mapped material texture slot.
+
+        Frozen product name: ``upload_and_bind_mapped_material_texture``.
+        Supported ``texture_slot`` values: ``base_color``, ``roughness``.
+        This is a separate runtime capability — not an official VisualMaterial channel.
+        Must be called on the Host thread with Host open and a mapped scene loaded.
+        Fail-closed (raises) on closed Host, invalid entity/slot, empty pixels, or unsupported slot.
+        """
+        if not self.is_open():
+            self._fail(
+                "upload_and_bind_mapped_material_texture requires an open NativeHost "
+                "(Host not open; native counters are KEY_ABSENT until Create)"
+            )
+        native = self.native_module()
+        if not hasattr(native, "upload_and_bind_mapped_material_texture"):
+            self._fail(
+                "Native Host is missing upload_and_bind_mapped_material_texture; "
+                "refusing to pretend the texture upload succeeded"
+            )
+        try:
+            native.upload_and_bind_mapped_material_texture(
+                str(path),
+                int(visual_index),
+                str(slot),
+                str(texture_slot),
+                pixels,
+            )
+        except Exception as exc:  # noqa: BLE001 — surface native fail-closed errors
+            self._fail(f"upload_and_bind_mapped_material_texture failed: {type(exc).__name__}: {exc}")
+
+
     def create_offscreen_view(self, view_id: int, width: int, height: int, pipeline_template: str | None = None) -> None:
         self._require_live()
         try:
