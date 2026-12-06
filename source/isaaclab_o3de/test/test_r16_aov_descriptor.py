@@ -45,10 +45,7 @@ from test_r10_o3de_renderer import (  # noqa: E402
 pytestmark = [pytest.mark.unit, pytest.mark.kitless]
 
 _FORBIDDEN_KINDS = (
-    "albedo",
-    "normals",
-    "motion_vectors",
-    "simple_shading",
+            "simple_shading",
     "simple_shading_col",
     "simple_shading_dep",
 )
@@ -275,9 +272,9 @@ def test_camera_cfg_accepts_rgb_hdr_and_rejects_unverified_kinds():
     camera = _camera_cfg(data_types=["rgb_hdr"])
     camera.validate_config()
     validate(camera)
-    for kind in ("albedo", "normals", "motion_vectors"):
+    for kind in ("instance_id_segmentation_fast", "simple_shading_full_mdl"):
         denied = _camera_cfg(data_types=[kind])
-        with pytest.raises(ValueError, match="only supports data types"):
+        with pytest.raises(ValueError, match="only supports data types|simple_shading|not supported"):
             denied.validate_config()
 
 
@@ -323,9 +320,19 @@ def test_rgb_and_rgb_hdr_are_separate_submits_without_ldr_fallback():
     renderer.close()
 
 
-@pytest.mark.parametrize("kind", ["albedo", "normals", "motion_vectors"])
+@pytest.mark.parametrize("kind", ["instance_id_segmentation_fast", "simple_shading_full_mdl"])
 def test_unverified_kinds_remain_fail_closed(kind: str):
     camera = _camera_cfg(data_types=[kind])
+    # simple_shading_* fails in O3DERendererCfg.validate_camera_cfg (ValueError);
+    # other undeclared kinds fail at create_render_data (O3DERendererError).
+    if kind.startswith("simple_shading"):
+        renderer = O3DERenderer(O3DERendererCfg(), sim=FakeSimulation(), context=FakeHdrNativeContext())
+        renderer.prepare_stage(None, 1)
+        with pytest.raises(ValueError, match="simple_shading|not supported|refusing"):
+            renderer.create_render_data(_spec(camera))
+        assert kind not in {str(k) for k in renderer.supported_output_types()}
+        renderer.close()
+        return
     renderer = O3DERenderer(O3DERendererCfg(), sim=FakeSimulation(), context=FakeHdrNativeContext())
     renderer.prepare_stage(None, 1)
     with pytest.raises(O3DERendererError, match="unsupported types"):

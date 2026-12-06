@@ -268,7 +268,7 @@ def test_size_mismatch_is_fail_closed():
     renderer.close()
 
 
-@pytest.mark.parametrize("kind", ["albedo", "normals", "instance_id_segmentation_fast"])
+@pytest.mark.parametrize("kind", ["instance_id_segmentation_fast"])
 def test_undeclared_kinds_remain_fail_closed(kind: str):
     camera = _camera_cfg(data_types=[kind])
     assert list(camera.data_types) == [kind]
@@ -293,7 +293,7 @@ def test_supported_output_types_include_depth_aliases_only():
     assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
     assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].channels == 1
     assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].dtype is wp.float32
-    assert RenderBufferKind.ALBEDO not in supported
+    assert RenderBufferKind.ALBEDO in supported
 
 
 def test_official_argv_resolves_o3de_depth():

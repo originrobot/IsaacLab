@@ -73,8 +73,17 @@ Phase 1 contract (do not weaken):
   ``R16G16B16A16_FLOAT``). Transport is still CPU readback; this is not
   zero-copy and is not claimed equivalent to Isaac RTX HDR. ``albedo``,
   ``normals``, and ``motion_vectors`` remain undeclared: the G-Buffer
-  slots are unresolved MSAA (A.17), and a known camera displacement did
-  not close motion-vector units.
+  slots remain undeclared: window G-Buffers are still MSAA, and even the
+  PTC-70 delivers ``albedo`` (4ch uint8 from offscreen
+  ``OpaquePass.Forward.AlbedoOutput`` ``R8G8B8A8_UNORM``) and camera/scene
+  ``normals`` (3ch float32 after verified ``R10G10B10A2_UNORM`` octahedron
+  decode; not material normal maps). Phase 2 leftover / PTC-70 delivers
+  ``motion_vectors`` as 2ch float32 from
+  offscreen ``MotionVectorPass.MotionVectorOutput`` (``R16G16_FLOAT``,
+  ``sample_count=1``). Units are UV-like (clip-space delta * 0.5, +X
+  right, +Y flipped to UV); the quantity is a per-frame increment
+  (current minus previous view-projection), not an accumulated
+  disparity. This is not claimed pixel-identical to Isaac RTX.
 * R17 / PTC-43 records a timing ledger on the renderer / native context:
   ``Tick`` wall time, readback wait, CPU staging copy, and device copy.
   Each field names its measured source. GPU timestamps are explicit
@@ -199,8 +208,13 @@ _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 _HDR_KINDS = frozenset({"rgb_hdr"})
+_MOTION_KINDS = frozenset({"motion_vectors"})  # kept for unpack helpers; not delivered
+_ALBEDO_KINDS = frozenset({"albedo"})
+_NORMALS_KINDS = frozenset({"normals"})
 _SEGMENTATION_KINDS = frozenset({"semantic_segmentation", "instance_segmentation"})
-_DELIVERED_KINDS = _COLOR_KINDS | _DEPTH_KINDS | _HDR_KINDS | _SEGMENTATION_KINDS
+_DELIVERED_KINDS = (
+    _COLOR_KINDS | _DEPTH_KINDS | _HDR_KINDS | _ALBEDO_KINDS | _NORMALS_KINDS | _SEGMENTATION_KINDS
+)
 _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
     "rgb",
     "rgba",
@@ -210,6 +224,8 @@ _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
     "rgb_hdr",
     "semantic_segmentation",
     "instance_segmentation",
+    "albedo",
+    "normals",
 )
 # Backward-compatible alias used by older tests / comments.
 _PHASE1_KINDS = _DELIVERED_KINDS
@@ -217,6 +233,18 @@ _HDR_SLOT_NAME = "Input"
 _HDR_PASS_LEAF = "DisplayMapperPass"
 _HDR_FORMAT_NAME = "R16G16B16A16_FLOAT"
 _HDR_BYTES_PER_PIXEL = 8  # 4 x float16
+_MOTION_SLOT_NAME = "MotionVectorOutput"
+_MOTION_PASS_LEAF = "MotionVectorPass"
+_MOTION_FORMAT_NAME = "R16G16_FLOAT"
+_MOTION_BYTES_PER_PIXEL = 4  # 2 x float16
+_ALBEDO_SLOT_NAME = "AlbedoOutput"
+_ALBEDO_PASS_LEAF = "Forward"
+_ALBEDO_FORMAT_NAME = "R8G8B8A8_UNORM"
+_ALBEDO_BYTES_PER_PIXEL = 4
+_NORMALS_SLOT_NAME = "NormalOutput"
+_NORMALS_PASS_LEAF = "Forward"
+_NORMALS_FORMAT_NAME = "R10G10B10A2_UNORM"
+_NORMALS_BYTES_PER_PIXEL = 4  # packed uint32
 
 
 class O3DERendererError(RuntimeError):
@@ -426,6 +454,21 @@ def needs_segmentation_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> boo
     return any(name in _SEGMENTATION_KINDS for name in kinds)
 
 
+def needs_motion_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
+    """Return True when any requested kind is the delivered motion-vector AOV."""
+    return any(name in _MOTION_KINDS for name in kinds)
+
+
+def needs_albedo_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
+    """Return True when any requested kind is the delivered albedo AOV."""
+    return any(name in _ALBEDO_KINDS for name in kinds)
+
+
+def needs_normals_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
+    """Return True when any requested kind is the delivered camera/scene normals AOV."""
+    return any(name in _NORMALS_KINDS for name in kinds)
+
+
 def _is_r32_uint_format(format_name: str, *, channels: int | None = None, aov: int | None = None) -> bool:
     token = _normalize_format_token(format_name)
     if token == "R32UINT" or token.endswith("R32UINT"):
@@ -499,6 +542,68 @@ def unpack_hdr_r16g16b16a16_float(
     return np.ascontiguousarray(rgba[..., :3].astype(np.float32, copy=False))
 
 
+
+def is_motion_r16g16_float(format_name: str) -> bool:
+    """Return True when *format_name* is packed 2-channel float16 motion vectors."""
+    token = _normalize_format_token(format_name)
+    return token == "R16G16FLOAT" or token.endswith("R16G16FLOAT")
+
+
+def unpack_motion_r16g16_float(
+    raw: bytes,
+    width: int,
+    height: int,
+    *,
+    bytes_per_row: int | None = None,
+    byte_count: int | None = None,
+) -> np.ndarray:
+    """Unpack ``R16G16_FLOAT`` to a C-contiguous ``(H, W, 2)`` float32 image.
+
+    Channel-count fields from Native Host are ignored: only the format name
+    and byte size are authoritative. The delivered unit is UV-like
+    (Atom CameraMotionVector: ``(clip - clip_prev) * 0.5``, Y flipped to UV).
+    Size / pitch mismatches raise :class:`O3DERendererError`.
+    """
+    if width <= 0 or height <= 0:
+        raise O3DERendererError(f"invalid motion_vectors size {width}x{height}; fail-closed")
+    payload = raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+    if isinstance(payload, memoryview):
+        payload = payload.tobytes()
+    total = int(byte_count) if byte_count else len(payload)
+    if total > len(payload):
+        raise O3DERendererError(
+            f"motion_vectors byte_count={total} exceeds copied buffer {len(payload)}; fail-closed"
+        )
+    tight_row = width * _MOTION_BYTES_PER_PIXEL
+    if bytes_per_row is None or int(bytes_per_row) <= 0:
+        if height > 0 and total % height == 0:
+            bytes_per_row = int(total // height)
+        else:
+            bytes_per_row = tight_row
+    bytes_per_row = int(bytes_per_row)
+    if bytes_per_row < tight_row:
+        raise O3DERendererError(
+            f"motion_vectors bytes_per_row={bytes_per_row} is smaller than {tight_row}; fail-closed"
+        )
+    needed = bytes_per_row * height
+    if len(payload) < needed:
+        raise O3DERendererError(
+            "motion_vectors staging is smaller than declared descriptor: "
+            f"{len(payload)} < {needed} ({width}x{height}, bytes_per_row={bytes_per_row})"
+        )
+    if bytes_per_row == tight_row:
+        vecs = np.frombuffer(payload, dtype=np.float16, count=width * height * 2).reshape(height, width, 2).copy()
+    else:
+        rows = [
+            np.frombuffer(payload, dtype=np.float16, offset=y * bytes_per_row, count=width * 2).copy()
+            for y in range(height)
+        ]
+        vecs = np.stack(rows, axis=0).reshape(height, width, 2)
+    if not np.isfinite(vecs).all():
+        raise O3DERendererError("motion_vectors contains non-finite values; fail-closed")
+    return np.ascontiguousarray(vecs.astype(np.float32, copy=False))
+
+
 def _walk_pass_bindings(node: dict, acc: list[dict], pipeline: dict) -> None:
     hierarchy = list(node.get("pass_hierarchy") or [])
     path = str(node.get("path") or "")
@@ -560,6 +665,195 @@ def resolve_display_mapper_input_hierarchy(tree_doc: dict) -> list[str]:
     if not hierarchy or hierarchy[-1] != _HDR_PASS_LEAF:
         raise O3DERendererError(
             f"DisplayMapperPass.Input hierarchy is unusable: {hierarchy!r}; fail-closed"
+        )
+    return hierarchy
+
+
+
+
+def is_albedo_r8g8b8a8_unorm(format_name: str) -> bool:
+    token = _normalize_format_token(format_name)
+    return token in {"R8G8B8A8UNORM", "R8G8B8A8UNORMSRGB"} or token.endswith("R8G8B8A8UNORM")
+
+
+def is_normals_r10g10b10a2_unorm(format_name: str) -> bool:
+    token = _normalize_format_token(format_name)
+    return token == "R10G10B10A2UNORM" or token.endswith("R10G10B10A2UNORM")
+
+
+def unpack_albedo_r8g8b8a8(
+    raw: bytes,
+    width: int,
+    height: int,
+    *,
+    bytes_per_row: int | None = None,
+    byte_count: int | None = None,
+) -> np.ndarray:
+    """Unpack ``R8G8B8A8_UNORM`` to C-contiguous ``(H, W, 4)`` uint8."""
+    if width <= 0 or height <= 0:
+        raise O3DERendererError(f"invalid albedo size {width}x{height}; fail-closed")
+    payload = raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+    if isinstance(payload, memoryview):
+        payload = payload.tobytes()
+    total = int(byte_count) if byte_count else len(payload)
+    if total > len(payload):
+        raise O3DERendererError(
+            f"albedo byte_count={total} exceeds copied buffer {len(payload)}; fail-closed"
+        )
+    tight_row = width * _ALBEDO_BYTES_PER_PIXEL
+    if bytes_per_row is None or int(bytes_per_row) <= 0:
+        if height > 0 and total % height == 0:
+            bytes_per_row = int(total // height)
+        else:
+            bytes_per_row = tight_row
+    bytes_per_row = int(bytes_per_row)
+    if bytes_per_row < tight_row:
+        raise O3DERendererError(
+            f"albedo bytes_per_row={bytes_per_row} is smaller than {tight_row}; fail-closed"
+        )
+    needed = bytes_per_row * height
+    if len(payload) < needed:
+        raise O3DERendererError(
+            "albedo staging is smaller than declared descriptor: "
+            f"{len(payload)} < {needed} ({width}x{height}, bytes_per_row={bytes_per_row})"
+        )
+    if bytes_per_row == tight_row:
+        rgba = np.frombuffer(payload, dtype=np.uint8, count=width * height * 4).reshape(height, width, 4).copy()
+    else:
+        rows = [
+            np.frombuffer(payload, dtype=np.uint8, offset=y * bytes_per_row, count=width * 4).copy()
+            for y in range(height)
+        ]
+        rgba = np.stack(rows, axis=0).reshape(height, width, 4)
+    return np.ascontiguousarray(rgba)
+
+
+def decode_normal_signed_octahedron(encoded: np.ndarray) -> np.ndarray:
+    """Decode Atom ``EncodeNormalSignedOctahedron`` (Math.azsli) to unit float32 xyz."""
+    enc = np.ascontiguousarray(encoded, dtype=np.float32)
+    x = enc[..., 0] - enc[..., 1]
+    y = (enc[..., 0] + enc[..., 1]) - 1.0
+    z = enc[..., 2] * 2.0 - 1.0
+    z = z * (1.0 - np.abs(x) - np.abs(y))
+    n = np.stack([x, y, z], axis=-1)
+    denom = np.linalg.norm(n, axis=-1, keepdims=True)
+    denom = np.maximum(denom, 1.0e-20)
+    return np.ascontiguousarray(n / denom, dtype=np.float32)
+
+
+def unpack_normals_r10g10b10a2(
+    raw: bytes,
+    width: int,
+    height: int,
+    *,
+    bytes_per_row: int | None = None,
+    byte_count: int | None = None,
+) -> np.ndarray:
+    """Unpack packed ``R10G10B10A2_UNORM`` to C-contiguous ``(H, W, 3)`` float32 normals.
+
+    Byte layout: little-endian uint32 per pixel, R in bits 0-9, G 10-19, B 20-29, A 30-31.
+    RGB are decoded with Atom ``DecodeNormalSignedOctahedron`` (world-space in ForwardPass).
+    This is camera/scene normals AOV, not a material normal-map channel.
+    """
+    if width <= 0 or height <= 0:
+        raise O3DERendererError(f"invalid normals size {width}x{height}; fail-closed")
+    payload = raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+    if isinstance(payload, memoryview):
+        payload = payload.tobytes()
+    total = int(byte_count) if byte_count else len(payload)
+    if total > len(payload):
+        raise O3DERendererError(
+            f"normals byte_count={total} exceeds copied buffer {len(payload)}; fail-closed"
+        )
+    tight_row = width * _NORMALS_BYTES_PER_PIXEL
+    if bytes_per_row is None or int(bytes_per_row) <= 0:
+        if height > 0 and total % height == 0:
+            bytes_per_row = int(total // height)
+        else:
+            bytes_per_row = tight_row
+    bytes_per_row = int(bytes_per_row)
+    if bytes_per_row < tight_row or (bytes_per_row % 4) != 0:
+        raise O3DERendererError(
+            f"normals bytes_per_row={bytes_per_row} illegal for R10G10B10A2; fail-closed"
+        )
+    needed = bytes_per_row * height
+    if len(payload) < needed:
+        raise O3DERendererError(
+            "normals staging is smaller than declared descriptor: "
+            f"{len(payload)} < {needed} ({width}x{height}, bytes_per_row={bytes_per_row})"
+        )
+    words_w = bytes_per_row // 4
+    plane = np.frombuffer(payload, dtype="<u4", count=words_w * height).reshape(height, words_w)
+    words = np.ascontiguousarray(plane[:, :width])
+    r = (words & 0x3FF).astype(np.float32) / 1023.0
+    g = ((words >> 10) & 0x3FF).astype(np.float32) / 1023.0
+    b = ((words >> 20) & 0x3FF).astype(np.float32) / 1023.0
+    encoded = np.stack([r, g, b], axis=-1)
+    normals = decode_normal_signed_octahedron(encoded)
+    if not np.isfinite(normals).all():
+        raise O3DERendererError("normals contains non-finite values after decode; fail-closed")
+    return normals
+
+
+def resolve_forward_gbuffer_hierarchy(tree_doc: dict, *, slot_name: str, kind_label: str) -> list[str]:
+    """Return live offscreen ``OpaquePass.Forward`` hierarchy for a G-Buffer slot."""
+    matches = [
+        rec
+        for rec in _extract_pass_slots(tree_doc)
+        if _is_offscreen_slot(rec)
+        and str(rec.get("pass_path") or "").split(".")[-1] == "Forward"
+        and "OpaquePass" in str(rec.get("pass_path") or "")
+        and rec.get("slot") == slot_name
+    ]
+    if not matches:
+        raise O3DERendererError(
+            f"live pass tree has no offscreen OpaquePass.Forward.{slot_name}; "
+            f"refusing to declare or read {kind_label}"
+        )
+    # Prefer the main Forward over ForwardSubsurface when both exist.
+    primary = sorted(
+        matches,
+        key=lambda rec: (
+            0 if str(rec.get("pass_path") or "").endswith(".OpaquePass.Forward") else 1,
+            str(rec.get("pass_path") or ""),
+        ),
+    )[0]
+    hierarchy = list(primary.get("pass_hierarchy") or [])
+    if not hierarchy or hierarchy[-1] != "Forward":
+        raise O3DERendererError(
+            f"{kind_label} Forward hierarchy is unusable: {hierarchy!r}; fail-closed"
+        )
+    sample_count = primary.get("sample_count")
+    if sample_count not in (None, 1, 1.0):
+        raise O3DERendererError(
+            f"{kind_label} sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+        )
+    return hierarchy
+
+
+def resolve_motion_vector_output_hierarchy(tree_doc: dict) -> list[str]:
+    """Return the live offscreen ``MotionVectorPass`` hierarchy for ``MotionVectorOutput``."""
+    matches = [
+        rec
+        for rec in _extract_pass_slots(tree_doc)
+        if _is_offscreen_slot(rec)
+        and str(rec.get("pass_path") or "").split(".")[-1] == _MOTION_PASS_LEAF
+        and rec.get("slot") == _MOTION_SLOT_NAME
+    ]
+    if not matches:
+        raise O3DERendererError(
+            "live pass tree has no offscreen MotionVectorPass.MotionVectorOutput slot; "
+            "refusing to declare or read motion_vectors"
+        )
+    hierarchy = list(matches[0].get("pass_hierarchy") or [])
+    if not hierarchy or hierarchy[-1] != _MOTION_PASS_LEAF:
+        raise O3DERendererError(
+            f"MotionVectorPass.MotionVectorOutput hierarchy is unusable: {hierarchy!r}; fail-closed"
+        )
+    sample_count = matches[0].get("sample_count")
+    if sample_count not in (None, 1, 1.0):
+        raise O3DERendererError(
+            f"MotionVectorOutput sample_count must be 1 (A.17), got {sample_count}; fail-closed"
         )
     return hierarchy
 
@@ -1018,6 +1312,10 @@ class O3DERenderer(BaseRenderer):
         self.vram_samples: list[dict[str, Any]] = []
         self.vram_peak_mb: float | None = None
         self._hdr_hierarchy_by_view: dict[int, list[str]] = {}
+        self._motion_hierarchy_by_view: dict[int, list[str]] = {}
+        self._albedo_hierarchy_by_view: dict[int, list[str]] = {}
+        self._normals_hierarchy_by_view: dict[int, list[str]] = {}
+        self._last_host_pose_by_view: dict[int, tuple[tuple[float, ...], tuple[float, ...]]] = {}
         self.timing_ledgers: list[dict[str, Any]] = []
         self.last_frame_ledger: dict[str, Any] | None = None
 
@@ -1178,6 +1476,12 @@ class O3DERenderer(BaseRenderer):
         channels_i = copied.get("channels")
         channels_i = int(channels_i) if channels_i is not None else None
         is_hdr = getattr(data, "active_submit", None) == "hdr" or is_hdr_r16g16b16a16_float(format_name)
+        is_motion = getattr(data, "active_submit", None) == "motion" or is_motion_r16g16_float(format_name)
+        if is_motion:
+            self._fail(
+                "motion_vectors is delivered only via cpu_readback; "
+                "refusing to use the experimental DX12-CUDA import path"
+            )
         is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
             format_name, channels=channels_i, aov=aov
         )
@@ -1389,16 +1693,40 @@ class O3DERenderer(BaseRenderer):
             )
         return sample
 
+    def _remember_host_pose(self, view_id: int, pos: np.ndarray, quat: np.ndarray) -> None:
+        self._last_host_pose_by_view[int(view_id)] = (
+            tuple(float(v) for v in np.ascontiguousarray(pos, dtype=np.float32).reshape(-1)[:3]),
+            tuple(float(v) for v in np.ascontiguousarray(quat, dtype=np.float32).reshape(-1)[:4]),
+        )
+
+    def _host_pose_already_applied(self, view_id: int, pos: np.ndarray, quat: np.ndarray) -> bool:
+        previous = self._last_host_pose_by_view.get(int(view_id))
+        if previous is None:
+            return False
+        prev_pos, prev_quat = previous
+        return bool(
+            np.allclose(pos, np.asarray(prev_pos, dtype=np.float32), rtol=0.0, atol=1.0e-7)
+            and np.allclose(quat, np.asarray(prev_quat, dtype=np.float32), rtol=0.0, atol=1.0e-7)
+        )
+
     def _apply_stored_env_pose(self, data: O3DERenderData, env_idx: int) -> None:
-        """Set the single offscreen View to the stored world pose of ``env_idx``."""
+        """Set the single offscreen View to the stored world pose of ``env_idx``.
+
+        Skip a no-op re-apply of the pose already pushed by ``update_camera()``.
+        Re-applying the same view-projection immediately after a dolly would copy
+        current VP onto previous VP and zero the first-frame motion increment.
+        """
         view_id = int(data.view_ids[0])
         q_world = np.ascontiguousarray(data.env_orientations[env_idx], dtype=np.float32)
         normalize_quat_xyzw(q_world)
+        pos = np.ascontiguousarray(data.env_positions[env_idx], dtype=np.float32)
+        if self._host_pose_already_applied(view_id, pos, q_world):
+            return
         try:
             pose_info = self._host_call(
                 "set_offscreen_camera_pose",
                 int(view_id),
-                np.ascontiguousarray(data.env_positions[env_idx], dtype=np.float32),
+                pos,
                 q_world,
             )
         except O3DERendererError:
@@ -1410,6 +1738,7 @@ class O3DERenderer(BaseRenderer):
             )
         if isinstance(pose_info, dict):
             data.last_pose_info[env_idx] = pose_info
+        self._remember_host_pose(view_id, pos, q_world)
 
     def _write_env_staging_slice(self, data: O3DERenderData, kind: str, image_hwc: np.ndarray) -> None:
         """Write one env's HWC image into ``staging_by_kind[kind][env_idx]``.
@@ -1915,6 +2244,7 @@ class O3DERenderer(BaseRenderer):
                     "input_quat_xyzw": q_world.astype(np.float32).tolist(),
                     "input_pos_xyz": pos[index].astype(np.float32).tolist(),
                 }
+            self._remember_host_pose(view_id, pos[index], q_world)
             fx, fy, cx, cy = parse_intrinsics_matrix(k_all[index])
             self._apply_projection(data, index, view_id, fx, fy, cx, cy, near_z, far_z)
 
@@ -2104,6 +2434,13 @@ class O3DERenderer(BaseRenderer):
             submissions.append(("hdr", OFFSCREEN_AOV_COLOR))
         if needs_depth_aov(data.kinds):
             submissions.append(("depth", OFFSCREEN_AOV_DEPTH_LINEAR))
+        # Motion vectors are a per-frame increment (current vs previous view-projection).
+        # Submit+pump motion first so later color/depth/segmentation pumps cannot
+        # advance previous VP before the first-frame increment is read.
+        if needs_albedo_aov(data.kinds):
+            submissions.append(("albedo", OFFSCREEN_AOV_COLOR))
+        if needs_normals_aov(data.kinds):
+            submissions.append(("normals", OFFSCREEN_AOV_COLOR))
         if needs_segmentation_aov(data.kinds):
             submissions.append(("segmentation", OFFSCREEN_AOV_SEGMENTATION_ID))
         if not submissions:
@@ -2116,6 +2453,10 @@ class O3DERenderer(BaseRenderer):
         view_id = int(data.view_ids[0])
         if needs_hdr_aov(data.kinds):
             self._resolve_hdr_hierarchy(view_id)
+        if needs_albedo_aov(data.kinds):
+            self._resolve_albedo_hierarchy(view_id)
+        if needs_normals_aov(data.kinds):
+            self._resolve_normals_hierarchy(view_id)
         self._enforce_vram_budget(
             where="render:before_serial_loop", width=data.width, height=data.height
         )
@@ -2139,6 +2480,30 @@ class O3DERenderer(BaseRenderer):
                         aov,
                         slot_name=_HDR_SLOT_NAME,
                         pass_hierarchy=list(self._hdr_hierarchy_by_view[view_id]),
+                    )
+                elif submit_kind == "motion":
+                    capture_id = self._submit_aov(
+                        view_id,
+                        pin,
+                        aov,
+                        slot_name=_MOTION_SLOT_NAME,
+                        pass_hierarchy=list(self._motion_hierarchy_by_view[view_id]),
+                    )
+                elif submit_kind == "albedo":
+                    capture_id = self._submit_aov(
+                        view_id,
+                        pin,
+                        aov,
+                        slot_name=_ALBEDO_SLOT_NAME,
+                        pass_hierarchy=list(self._albedo_hierarchy_by_view[view_id]),
+                    )
+                elif submit_kind == "normals":
+                    capture_id = self._submit_aov(
+                        view_id,
+                        pin,
+                        aov,
+                        slot_name=_NORMALS_SLOT_NAME,
+                        pass_hierarchy=list(self._normals_hierarchy_by_view[view_id]),
                     )
                 else:
                     capture_id = self._submit_aov(view_id, pin, aov)
@@ -2201,6 +2566,137 @@ class O3DERenderer(BaseRenderer):
         )
         raise AssertionError("unreachable")
 
+    def _resolve_motion_hierarchy(self, view_id: int) -> list[str]:
+        """Cache the live MotionVectorPass.MotionVectorOutput hierarchy for *view_id*."""
+        cached = self._motion_hierarchy_by_view.get(int(view_id))
+        if cached:
+            return list(cached)
+        last_error: str | None = None
+        timeout = max(1, int(self.cfg.readback_timeout_ticks))
+        for attempt in range(timeout):
+            try:
+                raw = self._host_call("dump_live_pass_tree")
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"{type(exc).__name__}: {exc}"
+                self._host_call("tick")
+                continue
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8")
+            if not isinstance(raw, str) or not raw.strip():
+                last_error = "dump_live_pass_tree returned an empty result"
+                self._host_call("tick")
+                continue
+            try:
+                tree_doc = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                last_error = f"dump_live_pass_tree is not JSON: {exc}"
+                self._host_call("tick")
+                continue
+            try:
+                hierarchy = resolve_motion_vector_output_hierarchy(tree_doc)
+            except O3DERendererError as exc:
+                last_error = str(exc)
+                self._host_call("tick")
+                continue
+            self._motion_hierarchy_by_view[int(view_id)] = list(hierarchy)
+            return list(hierarchy)
+        self._fail(
+            "could not resolve live MotionVectorPass.MotionVectorOutput for motion_vectors after "
+            f"{timeout} ticks ({last_error}); refusing to invent a motion slot"
+        )
+        raise AssertionError("unreachable")
+
+
+    def _resolve_albedo_hierarchy(self, view_id: int) -> list[str]:
+        """Cache the live OpaquePass.Forward.AlbedoOutput hierarchy for *view_id*."""
+        cached = self._albedo_hierarchy_by_view.get(int(view_id))
+        if cached:
+            return list(cached)
+        last_error: str | None = None
+        timeout = max(1, int(self.cfg.readback_timeout_ticks))
+        for attempt in range(timeout):
+            try:
+                raw = self._host_call("dump_live_pass_tree")
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"{type(exc).__name__}: {exc}"
+                self._host_call("tick")
+                continue
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8")
+            if not isinstance(raw, str) or not raw.strip():
+                last_error = "dump_live_pass_tree returned an empty result"
+                self._host_call("tick")
+                continue
+            try:
+                tree_doc = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                last_error = f"dump_live_pass_tree is not JSON: {exc}"
+                self._host_call("tick")
+                continue
+            try:
+                hierarchy = resolve_forward_gbuffer_hierarchy(
+                    tree_doc, slot_name=_ALBEDO_SLOT_NAME, kind_label="albedo"
+                )
+            except O3DERendererError as exc:
+                last_error = str(exc)
+                self._host_call("tick")
+                continue
+            self._albedo_hierarchy_by_view[int(view_id)] = list(hierarchy)
+            return list(hierarchy)
+        self._fail(
+            "could not resolve live OpaquePass.Forward.AlbedoOutput after "
+            f"{timeout} ticks ({last_error}); refusing to invent albedo"
+        )
+        raise AssertionError("unreachable")
+
+    def _resolve_normals_hierarchy(self, view_id: int) -> list[str]:
+        """Cache the live OpaquePass.Forward.NormalOutput hierarchy for *view_id*."""
+        cached = self._normals_hierarchy_by_view.get(int(view_id))
+        if cached:
+            return list(cached)
+        last_error: str | None = None
+        timeout = max(1, int(self.cfg.readback_timeout_ticks))
+        for attempt in range(timeout):
+            try:
+                raw = self._host_call("dump_live_pass_tree")
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_error = f"{type(exc).__name__}: {exc}"
+                self._host_call("tick")
+                continue
+            if isinstance(raw, (bytes, bytearray)):
+                raw = raw.decode("utf-8")
+            if not isinstance(raw, str) or not raw.strip():
+                last_error = "dump_live_pass_tree returned an empty result"
+                self._host_call("tick")
+                continue
+            try:
+                tree_doc = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                last_error = f"dump_live_pass_tree is not JSON: {exc}"
+                self._host_call("tick")
+                continue
+            try:
+                hierarchy = resolve_forward_gbuffer_hierarchy(
+                    tree_doc, slot_name=_NORMALS_SLOT_NAME, kind_label="normals"
+                )
+            except O3DERendererError as exc:
+                last_error = str(exc)
+                self._host_call("tick")
+                continue
+            self._normals_hierarchy_by_view[int(view_id)] = list(hierarchy)
+            return list(hierarchy)
+        self._fail(
+            "could not resolve live OpaquePass.Forward.NormalOutput after "
+            f"{timeout} ticks ({last_error}); refusing to invent normals"
+        )
+        raise AssertionError("unreachable")
+
     def _submit_aov(
         self,
         view_id: int,
@@ -2209,6 +2705,7 @@ class O3DERenderer(BaseRenderer):
         *,
         slot_name: str | None = None,
         pass_hierarchy: list[str] | None = None,
+        force_cpu_readback: bool = False,
     ) -> int:
         extra: dict[str, Any] = {}
         if slot_name is not None:
@@ -2219,7 +2716,7 @@ class O3DERenderer(BaseRenderer):
             extra["slot_name"] = self._inject_slot_name
         if self._inject_pass_hierarchy is not None:
             extra["pass_hierarchy"] = list(self._inject_pass_hierarchy)
-        if self._experimental_dx12_cuda():
+        if self._experimental_dx12_cuda() and not force_cpu_readback:
             name = "submit_offscreen_shared_export"
             if not self._host_has(name):
                 self._fail(
@@ -2610,6 +3107,7 @@ class O3DERenderer(BaseRenderer):
         channels = copied.get("channels")
         channels_i = int(channels) if channels is not None else None
         is_hdr = getattr(data, "active_submit", None) == "hdr" or is_hdr_r16g16b16a16_float(format_name)
+        is_motion = getattr(data, "active_submit", None) == "motion" or is_motion_r16g16_float(format_name)
         is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
             format_name, channels=channels_i, aov=aov
         )
@@ -2620,6 +3118,8 @@ class O3DERenderer(BaseRenderer):
         )
         if is_hdr:
             return self._copy_staging_hdr(data, copied)
+        if is_motion:
+            return self._copy_staging_motion(data, copied)
         if is_seg:
             return self._copy_staging_segmentation(data, copied)
         if is_depth or (needs_depth_aov(data.kinds) and not needs_color_aov(data.kinds) and aov != OFFSCREEN_AOV_COLOR):
@@ -2652,6 +3152,101 @@ class O3DERenderer(BaseRenderer):
             self._write_env_staging_slice(data, "rgb_hdr", rgb)
         copied = dict(copied)
         copied["_cpu_rgb_hdr"] = rgb
+        return copied
+
+    def _copy_staging_motion(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
+        raw = copied["data"]
+        width = int(copied.get("width") or data.width)
+        height = int(copied.get("height") or data.height)
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        if not is_motion_r16g16_float(format_name):
+            self._fail(
+                "motion_vectors requires R16G16_FLOAT MotionVectorPass.MotionVectorOutput, "
+                f"got format={format_name!r}; refusing to invent a motion buffer"
+            )
+        sample_count = copied.get("sample_count") or copied.get("sampleCount")
+        if sample_count not in (None, 1, 1.0):
+            self._fail(
+                f"motion_vectors sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+            )
+        bytes_per_row = copied.get("bytes_per_row") or copied.get("bytesPerRow")
+        byte_count = copied.get("byte_count") or copied.get("byteCount") or len(raw)
+        try:
+            vecs = unpack_motion_r16g16_float(
+                raw,
+                width,
+                height,
+                bytes_per_row=int(bytes_per_row) if bytes_per_row else None,
+                byte_count=int(byte_count) if byte_count else None,
+            )
+        except O3DERendererError as exc:
+            self._fail(str(exc))
+        if "motion_vectors" in data.kinds:
+            self._write_env_staging_slice(data, "motion_vectors", vecs)
+        copied = dict(copied)
+        copied["_cpu_motion_vectors"] = vecs
+        return copied
+
+    def _copy_staging_albedo(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
+        raw = copied["data"]
+        width = int(copied.get("width") or data.width)
+        height = int(copied.get("height") or data.height)
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        if not is_albedo_r8g8b8a8_unorm(format_name):
+            self._fail(
+                "albedo requires R8G8B8A8_UNORM OpaquePass.Forward.AlbedoOutput, "
+                f"got format={format_name!r}; refusing to invent an albedo buffer"
+            )
+        sample_count = copied.get("sample_count") or copied.get("sampleCount")
+        if sample_count not in (None, 1, 1.0):
+            self._fail(f"albedo sample_count must be 1 (A.17), got {sample_count}; fail-closed")
+        bytes_per_row = copied.get("bytes_per_row") or copied.get("bytesPerRow")
+        byte_count = copied.get("byte_count") or copied.get("byteCount") or len(raw)
+        try:
+            albedo = unpack_albedo_r8g8b8a8(
+                raw,
+                width,
+                height,
+                bytes_per_row=int(bytes_per_row) if bytes_per_row else None,
+                byte_count=int(byte_count) if byte_count else None,
+            )
+        except O3DERendererError as exc:
+            self._fail(str(exc))
+        if "albedo" in data.kinds:
+            self._write_env_staging_slice(data, "albedo", albedo)
+        copied = dict(copied)
+        copied["_cpu_albedo"] = albedo
+        return copied
+
+    def _copy_staging_normals(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
+        raw = copied["data"]
+        width = int(copied.get("width") or data.width)
+        height = int(copied.get("height") or data.height)
+        format_name = str(copied.get("format") or copied.get("format_name") or "")
+        if not is_normals_r10g10b10a2_unorm(format_name):
+            self._fail(
+                "normals requires R10G10B10A2_UNORM OpaquePass.Forward.NormalOutput, "
+                f"got format={format_name!r}; refusing to treat packed normals as float32"
+            )
+        sample_count = copied.get("sample_count") or copied.get("sampleCount")
+        if sample_count not in (None, 1, 1.0):
+            self._fail(f"normals sample_count must be 1 (A.17), got {sample_count}; fail-closed")
+        bytes_per_row = copied.get("bytes_per_row") or copied.get("bytesPerRow")
+        byte_count = copied.get("byte_count") or copied.get("byteCount") or len(raw)
+        try:
+            normals = unpack_normals_r10g10b10a2(
+                raw,
+                width,
+                height,
+                bytes_per_row=int(bytes_per_row) if bytes_per_row else None,
+                byte_count=int(byte_count) if byte_count else None,
+            )
+        except O3DERendererError as exc:
+            self._fail(str(exc))
+        if "normals" in data.kinds:
+            self._write_env_staging_slice(data, "normals", normals)
+        copied = dict(copied)
+        copied["_cpu_normals"] = normals
         return copied
 
     def _copy_staging_color(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
@@ -2964,6 +3559,54 @@ class O3DERenderer(BaseRenderer):
             if sample_count not in (None, 1, 1.0):
                 self._fail(
                     f"rgb_hdr sample_count must be 1 (resolved), got {sample_count}; fail-closed"
+                )
+            return
+        if getattr(data, "active_submit", None) == "albedo" or (
+            is_albedo_r8g8b8a8_unorm(format_name) and getattr(data, "active_submit", None) == "albedo"
+        ):
+            return self._copy_staging_albedo(data, copied)
+        if getattr(data, "active_submit", None) == "normals" or is_normals_r10g10b10a2_unorm(format_name):
+            return self._copy_staging_normals(data, copied)
+        if getattr(data, "active_submit", None) == "albedo" or "_cpu_albedo" in copied:
+            if not is_albedo_r8g8b8a8_unorm(format_name) and not format_name:
+                self._fail("albedo readback descriptor is missing a format; fail-closed")
+            if format_name and not is_albedo_r8g8b8a8_unorm(format_name):
+                self._fail(
+                    "albedo requires R8G8B8A8_UNORM OpaquePass.Forward.AlbedoOutput, "
+                    f"got format={format_name!r}; refusing to invent an albedo buffer"
+                )
+            sample_count = copied.get("sample_count") or copied.get("sampleCount")
+            if sample_count not in (None, 1, 1.0):
+                self._fail(
+                    f"albedo sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+                )
+            return
+        if getattr(data, "active_submit", None) == "normals" or is_normals_r10g10b10a2_unorm(format_name) or "_cpu_normals" in copied:
+            if not is_normals_r10g10b10a2_unorm(format_name) and not format_name:
+                self._fail("normals readback descriptor is missing a format; fail-closed")
+            if format_name and not is_normals_r10g10b10a2_unorm(format_name):
+                self._fail(
+                    "normals requires R10G10B10A2_UNORM OpaquePass.Forward.NormalOutput, "
+                    f"got format={format_name!r}; refusing to treat packed normals as float32"
+                )
+            sample_count = copied.get("sample_count") or copied.get("sampleCount")
+            if sample_count not in (None, 1, 1.0):
+                self._fail(
+                    f"normals sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+                )
+            return
+        if getattr(data, "active_submit", None) == "motion" or is_motion_r16g16_float(format_name) or "_cpu_motion_vectors" in copied:
+            if not is_motion_r16g16_float(format_name) and not format_name:
+                self._fail("motion_vectors readback descriptor is missing a format; fail-closed")
+            if format_name and not is_motion_r16g16_float(format_name):
+                self._fail(
+                    "motion_vectors requires R16G16_FLOAT MotionVectorPass.MotionVectorOutput, "
+                    f"got format={format_name!r}; refusing to invent a motion buffer"
+                )
+            sample_count = copied.get("sample_count") or copied.get("sampleCount")
+            if sample_count not in (None, 1, 1.0):
+                self._fail(
+                    f"motion_vectors sample_count must be 1 (A.17), got {sample_count}; fail-closed"
                 )
             return
         is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(

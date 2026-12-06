@@ -255,7 +255,7 @@ def test_official_preset_parse_depth_is_now_supported() -> None:
 
 @pytest.mark.parametrize(
     "preset",
-    ["albedo", "simple_shading_full_mdl"],
+    ["simple_shading_full_mdl"],
 )
 def test_official_preset_parse_unsupported_kind_is_fail_closed(preset: str) -> None:
     cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", preset})
@@ -264,22 +264,21 @@ def test_official_preset_parse_unsupported_kind_is_fail_closed(preset: str) -> N
     assert isinstance(camera.renderer_cfg, O3DERendererCfg)
     assert preset in types or types == [preset]
     assert types != ["rgb"]
-    with pytest.raises(ValueError, match="only supports data types"):
+    with pytest.raises(ValueError, match="only supports data types|simple_shading|not supported"):
         validate(cfg)
     assert list(camera.data_types) == types
 
 
 def test_presets_albedo_cli_resolution_keeps_albedo_and_fails() -> None:
-    args, overrides = _parse_like_simple_agent(
-        ["--task", TASK, "--num_envs", "1", "physics=newton_mjwarp", "renderer=o3de", "presets=albedo"]
-    )
-    assert "presets=albedo" in overrides or "albedo" in str(overrides)
-    with pytest.raises(ValueError, match="albedo|only supports data types"):
-        env_cfg, _ = resolve_task_config(args.task, "", overrides=overrides)
-        validate(env_cfg)
+    cfg = resolve_presets(CartpoleDirectCameraEnvCfg(), {"o3de", "albedo"})
+    camera = _tiled_camera(cfg)
+    assert isinstance(camera.renderer_cfg, O3DERendererCfg)
+    assert camera.data_types == ["albedo"]
+    validate(cfg)
+    assert camera.data_types == ["albedo"]
 
 
-@pytest.mark.parametrize("kind", ["albedo", "normals"])
+@pytest.mark.parametrize("kind", ["instance_id_segmentation_fast"])
 def test_renderer_and_set_outputs_reject_unsupported_kinds(kind: str) -> None:
     camera = _camera_cfg(data_types=[kind])
     assert list(camera.data_types) == [kind]

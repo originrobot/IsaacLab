@@ -509,13 +509,15 @@ def test_c1_all_abstract_methods_implemented_and_instantiable():
         RenderBufferKind.RGB_HDR,
         RenderBufferKind.SEMANTIC_SEGMENTATION,
         RenderBufferKind.INSTANCE_SEGMENTATION,
+        RenderBufferKind.ALBEDO,
+        RenderBufferKind.NORMALS,
     }
     assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
     assert RenderBufferKind.SEMANTIC_SEGMENTATION in supported
     assert RenderBufferKind.INSTANCE_SEGMENTATION in supported
     assert RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST not in supported
-    assert RenderBufferKind.ALBEDO not in supported
-    assert RenderBufferKind.NORMALS not in supported
+    assert RenderBufferKind.ALBEDO in supported
+    assert RenderBufferKind.NORMALS in supported
     assert RenderBufferKind.MOTION_VECTORS not in supported
     # HEAD BaseRenderer deleted prepare_cameras; this renderer must not revive it.
     assert "prepare_cameras" not in type(renderer).__dict__
@@ -544,9 +546,9 @@ def test_distance_to_camera_is_supported_after_a2_formula_close():
 
 def test_set_outputs_rejects_undeclared_kind_and_does_not_claim_id_to_labels():
     renderer, render_data, outputs, sim, context, spec = _make_renderer()
-    albedo = _proxy(wp.zeros((1, 96, 96, 4), dtype=wp.uint8, device="cpu"))
+    bad = _proxy(wp.zeros((1, 96, 96, 1), dtype=wp.int32, device="cpu"))
     with pytest.raises(O3DERendererError, match="does not deliver"):
-        renderer.set_outputs(render_data, {"rgb": outputs["rgb"], "albedo": albedo})
+        renderer.set_outputs(render_data, {"rgb": outputs["rgb"], "instance_id_segmentation_fast": bad})
     # A fresh renderer on the happy path must not fabricate segmentation metadata.
     renderer, render_data, outputs, sim, context, spec = _make_renderer()
     camera_data = _official_step(renderer, render_data)

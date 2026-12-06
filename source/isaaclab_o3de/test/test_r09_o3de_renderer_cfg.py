@@ -71,6 +71,8 @@ def test_default_cfg_fields_and_supported_output_types():
         RenderBufferKind.RGB_HDR,
         RenderBufferKind.SEMANTIC_SEGMENTATION,
         RenderBufferKind.INSTANCE_SEGMENTATION,
+        RenderBufferKind.ALBEDO,
+        RenderBufferKind.NORMALS,
     }
     assert supported[RenderBufferKind.RGB] == (3, wp.uint8) or (
         supported[RenderBufferKind.RGB].channels == 3 and supported[RenderBufferKind.RGB].dtype is wp.uint8
@@ -83,7 +85,9 @@ def test_default_cfg_fields_and_supported_output_types():
     assert supported[RenderBufferKind.DISTANCE_TO_IMAGE_PLANE].dtype is wp.float32
     assert supported[RenderBufferKind.RGB_HDR].channels == 3
     assert supported[RenderBufferKind.RGB_HDR].dtype is wp.float32
-    assert RenderBufferKind.ALBEDO not in supported
+    assert RenderBufferKind.ALBEDO in supported
+    assert supported[RenderBufferKind.ALBEDO].channels == 4
+    assert supported[RenderBufferKind.ALBEDO].dtype is wp.uint8
     assert RenderBufferKind.DISTANCE_TO_CAMERA in supported
     assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].channels == 1
     assert supported[RenderBufferKind.DISTANCE_TO_CAMERA].dtype is wp.float32
@@ -92,7 +96,9 @@ def test_default_cfg_fields_and_supported_output_types():
     assert supported[RenderBufferKind.INSTANCE_SEGMENTATION].channels == 4
     assert supported[RenderBufferKind.INSTANCE_SEGMENTATION].dtype is wp.uint8
     assert RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST not in supported
-    assert RenderBufferKind.NORMALS not in supported
+    assert RenderBufferKind.NORMALS in supported
+    assert supported[RenderBufferKind.NORMALS].channels == 3
+    assert supported[RenderBufferKind.NORMALS].dtype is wp.float32
     assert RenderBufferKind.MOTION_VECTORS not in supported
 
 
@@ -121,10 +127,8 @@ def test_depth_aliases_validate_config_passes(data_types):
 @pytest.mark.parametrize(
     ("data_types", "unsupported"),
     [
-        (["albedo"], ["albedo"]),
         (["instance_id_segmentation_fast"], ["instance_id_segmentation_fast"]),
         (["simple_shading_full_mdl"], ["simple_shading_full_mdl"]),
-        (["normals"], ["normals"]),
     ],
 )
 def test_unsupported_data_types_match_official_validate_config_wording(data_types, unsupported):
@@ -144,9 +148,9 @@ def test_unsupported_data_types_match_official_validate_config_wording(data_type
 
 def test_presets_albedo_does_not_silently_become_rgb():
     camera = _camera_cfg(data_types=["albedo"])
-    with pytest.raises(ValueError, match="albedo"):
-        camera.validate_config()
+    camera.validate_config()
     assert camera.data_types == ["albedo"]
+    assert RenderBufferKind.ALBEDO in O3DERendererCfg().supported_output_types()
 
 
 @pytest.mark.parametrize(

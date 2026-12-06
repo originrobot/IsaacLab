@@ -69,10 +69,10 @@ ALLOWED_OUTPUT_TYPES = {
     "rgb_hdr",
     "semantic_segmentation",
     "instance_segmentation",
+    "albedo",
+    "normals",
 }
 FORBIDDEN_OUTPUT_TYPES = {
-    "normals",
-    "albedo",
     "motion_vectors",
     "instance_id_segmentation_fast",
 }
