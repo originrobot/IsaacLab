@@ -357,9 +357,9 @@ class O3DERendererCfg(RendererCfg):
     Declares the layouts actually delivered: ``rgb`` / ``rgba`` (Phase 1),
     ``depth`` / ``distance_to_image_plane`` (Phase 1b / R13), ``rgb_hdr``
     (R16, 3ch float32), and ``distance_to_camera`` (Phase 2 follow-up / A.2,
-    1ch float32), ``albedo`` (4ch uint8), and camera/scene ``normals``
-    (3ch float32 after R10G10B10A2 unpack). ``motion_vectors`` stay undeclared
-    (official first-frame value domain did not close on PTC-70 Host).
+    1ch float32), ``motion_vectors`` (2ch float32; PTC-70 motion-order fix),
+    ``albedo`` (4ch uint8), and camera/scene ``normals``
+    (3ch float32 after R10G10B10A2 unpack).
     ``num_envs>1`` is rendered
     by a single offscreen View posed and read back once per environment
     (R14); this is not a tiled render product and is not claimed equivalent
@@ -492,9 +492,9 @@ class O3DERendererCfg(RendererCfg):
         2026-11-30 against the existing e2e5 official read_output evidence;
         this wording update is not a new close. R18 adds ``semantic_segmentation`` and
         ``instance_segmentation`` (colorize on: 4ch uint8; off: 1ch int32).
-        PTC-70 adds ``albedo`` (4ch uint8 from ``AlbedoOutput``) and camera/scene
+        PTC-70 adds ``motion_vectors`` (2ch float32; submit before other AOV Tick),
+        ``albedo`` (4ch uint8 from ``AlbedoOutput``), and camera/scene
         ``normals`` (3ch float32 after octahedron decode of ``NormalOutput``).
-        ``motion_vectors`` remain undeclared after official first-frame domain failed to close.
         ``instance_id_segmentation_fast``, and other undeclared AOVs must not
         appear here so :meth:`CameraCfg.validate_config` rejects them at
         construction time.
@@ -512,6 +512,7 @@ class O3DERendererCfg(RendererCfg):
             RenderBufferKind.RGB_HDR: RenderBufferSpec(3, wp.float32),
             RenderBufferKind.SEMANTIC_SEGMENTATION: segmentation_spec(self.colorize_semantic_segmentation),
             RenderBufferKind.INSTANCE_SEGMENTATION: segmentation_spec(self.colorize_instance_segmentation),
+            RenderBufferKind.MOTION_VECTORS: RenderBufferSpec(2, wp.float32),
             RenderBufferKind.ALBEDO: RenderBufferSpec(4, wp.uint8),
             RenderBufferKind.NORMALS: RenderBufferSpec(3, wp.float32),
         }

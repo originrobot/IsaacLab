@@ -64,7 +64,7 @@ def test_albedo_normals_declared() -> None:
     supported = cfg.supported_output_types()
     assert RenderBufferKind.ALBEDO in supported
     assert RenderBufferKind.NORMALS in supported
-    assert RenderBufferKind.MOTION_VECTORS not in supported
+    assert RenderBufferKind.MOTION_VECTORS in supported
     for kind in (
         RenderBufferKind.RGB,
         RenderBufferKind.RGBA,

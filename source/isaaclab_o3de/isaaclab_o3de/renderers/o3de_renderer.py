@@ -208,12 +208,12 @@ _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 _HDR_KINDS = frozenset({"rgb_hdr"})
-_MOTION_KINDS = frozenset({"motion_vectors"})  # kept for unpack helpers; not delivered
+_MOTION_KINDS = frozenset({"motion_vectors"})
 _ALBEDO_KINDS = frozenset({"albedo"})
 _NORMALS_KINDS = frozenset({"normals"})
 _SEGMENTATION_KINDS = frozenset({"semantic_segmentation", "instance_segmentation"})
 _DELIVERED_KINDS = (
-    _COLOR_KINDS | _DEPTH_KINDS | _HDR_KINDS | _ALBEDO_KINDS | _NORMALS_KINDS | _SEGMENTATION_KINDS
+    _COLOR_KINDS | _DEPTH_KINDS | _HDR_KINDS | _MOTION_KINDS | _ALBEDO_KINDS | _NORMALS_KINDS | _SEGMENTATION_KINDS
 )
 _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
     "rgb",
@@ -224,6 +224,7 @@ _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
     "rgb_hdr",
     "semantic_segmentation",
     "instance_segmentation",
+    "motion_vectors",
     "albedo",
     "normals",
 )
@@ -2428,15 +2429,18 @@ class O3DERenderer(BaseRenderer):
                 f"instance_count={instance_count}"
             )
         submissions: list[tuple[str, int]] = []
+        # Motion vectors are a per-frame increment (current vs previous view-projection).
+        # MUST submit+pump motion first: later color/depth/albedo/normals waits call
+        # Tick → View::UpdateSrg(), which copies current VP onto previous VP and
+        # collapses CameraMotionVector to float16 noise (~±5.96e-8).
+        if needs_motion_aov(data.kinds):
+            submissions.append(("motion", OFFSCREEN_AOV_COLOR))
         if needs_color_aov(data.kinds):
             submissions.append(("color", OFFSCREEN_AOV_COLOR))
         if needs_hdr_aov(data.kinds):
             submissions.append(("hdr", OFFSCREEN_AOV_COLOR))
         if needs_depth_aov(data.kinds):
             submissions.append(("depth", OFFSCREEN_AOV_DEPTH_LINEAR))
-        # Motion vectors are a per-frame increment (current vs previous view-projection).
-        # Submit+pump motion first so later color/depth/segmentation pumps cannot
-        # advance previous VP before the first-frame increment is read.
         if needs_albedo_aov(data.kinds):
             submissions.append(("albedo", OFFSCREEN_AOV_COLOR))
         if needs_normals_aov(data.kinds):
@@ -2453,6 +2457,8 @@ class O3DERenderer(BaseRenderer):
         view_id = int(data.view_ids[0])
         if needs_hdr_aov(data.kinds):
             self._resolve_hdr_hierarchy(view_id)
+        if needs_motion_aov(data.kinds):
+            self._resolve_motion_hierarchy(view_id)
         if needs_albedo_aov(data.kinds):
             self._resolve_albedo_hierarchy(view_id)
         if needs_normals_aov(data.kinds):

@@ -275,6 +275,7 @@ def test_already_delivered_kinds_are_not_regressed():
         RenderBufferKind.RGB_HDR,
         RenderBufferKind.SEMANTIC_SEGMENTATION,
         RenderBufferKind.INSTANCE_SEGMENTATION,
+        RenderBufferKind.MOTION_VECTORS,
     }
     assert expected <= supported
     assert RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST not in supported

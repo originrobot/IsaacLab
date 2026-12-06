@@ -509,6 +509,7 @@ def test_c1_all_abstract_methods_implemented_and_instantiable():
         RenderBufferKind.RGB_HDR,
         RenderBufferKind.SEMANTIC_SEGMENTATION,
         RenderBufferKind.INSTANCE_SEGMENTATION,
+        RenderBufferKind.MOTION_VECTORS,
         RenderBufferKind.ALBEDO,
         RenderBufferKind.NORMALS,
     }
@@ -518,7 +519,8 @@ def test_c1_all_abstract_methods_implemented_and_instantiable():
     assert RenderBufferKind.INSTANCE_ID_SEGMENTATION_FAST not in supported
     assert RenderBufferKind.ALBEDO in supported
     assert RenderBufferKind.NORMALS in supported
-    assert RenderBufferKind.MOTION_VECTORS not in supported
+    assert RenderBufferKind.MOTION_VECTORS in supported
+    assert supported[RenderBufferKind.MOTION_VECTORS].channels == 2
     # HEAD BaseRenderer deleted prepare_cameras; this renderer must not revive it.
     assert "prepare_cameras" not in type(renderer).__dict__
     assert "prepare_cameras" not in type(renderer).__mro__[1].__dict__

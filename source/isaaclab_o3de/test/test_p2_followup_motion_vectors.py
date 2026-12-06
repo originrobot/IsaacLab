@@ -72,8 +72,9 @@ def test_is_motion_format_token() -> None:
 def test_motion_vectors_is_declared_after_host_value_domain() -> None:
     cfg = O3DERendererCfg()
     supported = cfg.supported_output_types()
-    # PTC-70 Host: official first-frame domain did not close; keep fail-closed.
-    assert RenderBufferKind.MOTION_VECTORS not in supported
+    assert RenderBufferKind.MOTION_VECTORS in supported
+    assert supported[RenderBufferKind.MOTION_VECTORS].channels == 2
+    assert supported[RenderBufferKind.MOTION_VECTORS].dtype is wp.float32
     # Already delivered kinds must not regress.
     for kind in (
         RenderBufferKind.RGB,
@@ -88,19 +89,19 @@ def test_motion_vectors_is_declared_after_host_value_domain() -> None:
         assert kind in supported
     assert RenderBufferKind.ALBEDO in supported
     assert RenderBufferKind.NORMALS in supported
-    assert RenderBufferKind.MOTION_VECTORS not in supported
+    assert RenderBufferKind.MOTION_VECTORS in supported
     camera = CameraCfg(
         prim_path="/World/camera",
         spawn=PinholeCameraCfg(),
         data_types=["motion_vectors"],
         renderer_cfg=O3DERendererCfg(),
     )
-    with pytest.raises(ValueError, match="only supports data types|motion_vectors"):
-        camera.validate_config()
+    camera.validate_config()
+    assert camera.data_types == ["motion_vectors"]
     assert cfg.headless is False
 
 
-@pytest.mark.parametrize("kind", ["motion_vectors", "simple_shading_full_mdl", "instance_id_segmentation_fast"])
+@pytest.mark.parametrize("kind", ["simple_shading_full_mdl", "instance_id_segmentation_fast"])
 def test_remaining_undeclared_kinds_stay_fail_closed(kind: str) -> None:
     camera = CameraCfg(
         prim_path="/World/camera",

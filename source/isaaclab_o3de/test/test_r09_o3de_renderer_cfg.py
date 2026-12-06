@@ -71,6 +71,7 @@ def test_default_cfg_fields_and_supported_output_types():
         RenderBufferKind.RGB_HDR,
         RenderBufferKind.SEMANTIC_SEGMENTATION,
         RenderBufferKind.INSTANCE_SEGMENTATION,
+        RenderBufferKind.MOTION_VECTORS,
         RenderBufferKind.ALBEDO,
         RenderBufferKind.NORMALS,
     }
@@ -99,7 +100,9 @@ def test_default_cfg_fields_and_supported_output_types():
     assert RenderBufferKind.NORMALS in supported
     assert supported[RenderBufferKind.NORMALS].channels == 3
     assert supported[RenderBufferKind.NORMALS].dtype is wp.float32
-    assert RenderBufferKind.MOTION_VECTORS not in supported
+    assert RenderBufferKind.MOTION_VECTORS in supported
+    assert supported[RenderBufferKind.MOTION_VECTORS].channels == 2
+    assert supported[RenderBufferKind.MOTION_VECTORS].dtype is wp.float32
 
 
 def test_cartpole_rgb_camera_validate_config_passes():
