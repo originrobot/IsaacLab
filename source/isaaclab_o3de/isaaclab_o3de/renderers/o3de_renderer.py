@@ -228,6 +228,26 @@ _SUPPORTED_KIND_NAMES: tuple[str, ...] = (
     "albedo",
     "normals",
 )
+
+# PTC-75: non-default DX12 shared-handle CUDA import support surface.
+# Kinds outside this set must fail-closed on the experimental path (no silent CPU pixels).
+_EXPERIMENTAL_DX12_CUDA_DEVICE_KINDS = frozenset(
+    {
+        "rgb",
+        "rgba",
+        "depth",
+        "distance_to_image_plane",
+        "distance_to_camera",
+        "semantic_segmentation",
+        "instance_segmentation",
+        "motion_vectors",
+        "albedo",
+        "normals",
+        "rgb_hdr",
+    }
+)
+# Empty: kinds formerly fail-closed here are now on the device surface (still fail-closed on import error).
+_EXPERIMENTAL_DX12_CUDA_FAIL_CLOSED_KINDS = frozenset()
 # Backward-compatible alias used by older tests / comments.
 _PHASE1_KINDS = _DELIVERED_KINDS
 _HDR_SLOT_NAME = "Input"
@@ -435,6 +455,21 @@ def empty_transform_buffers() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     )
 
 
+def experimental_dx12_cuda_unsupported_kinds(
+    kinds: tuple[str, ...] | list[str] | set[str],
+) -> tuple[str, ...]:
+    """Return requested kinds that the experimental DX12-CUDA path must refuse."""
+    requested = {str(kind) for kind in kinds}
+    unsupported = sorted(requested & _EXPERIMENTAL_DX12_CUDA_FAIL_CLOSED_KINDS)
+    # Any delivered kind outside the device surface also fails closed.
+    other = sorted(
+        k
+        for k in requested
+        if k in _DELIVERED_KINDS and k not in _EXPERIMENTAL_DX12_CUDA_DEVICE_KINDS and k not in _EXPERIMENTAL_DX12_CUDA_FAIL_CLOSED_KINDS
+    )
+    return tuple(dict.fromkeys([*unsupported, *other]))
+
+
 def needs_color_aov(kinds: tuple[str, ...] | list[str] | set[str]) -> bool:
     """Return True when any requested kind is a Color AOV alias."""
     return any(name in _COLOR_KINDS for name in kinds)
@@ -600,8 +635,15 @@ def unpack_motion_r16g16_float(
             for y in range(height)
         ]
         vecs = np.stack(rows, axis=0).reshape(height, width, 2)
-    if not np.isfinite(vecs).all():
-        raise O3DERendererError("motion_vectors contains non-finite values; fail-closed")
+    finite = np.isfinite(vecs)
+    if not finite.all():
+        # Sky / invalid depth often encode Inf in CameraMotionVector; clear to 0 for delivery.
+        # Still fail-closed if every pixel is non-finite (transport corruption).
+        if int(finite.sum()) == 0:
+            raise O3DERendererError(
+                "motion_vectors all non-finite; fail-closed (likely wrong attachment/format)"
+            )
+        vecs = np.where(finite, vecs, np.float16(0))
     return np.ascontiguousarray(vecs.astype(np.float32, copy=False))
 
 
@@ -1478,11 +1520,7 @@ class O3DERenderer(BaseRenderer):
         channels_i = int(channels_i) if channels_i is not None else None
         is_hdr = getattr(data, "active_submit", None) == "hdr" or is_hdr_r16g16b16a16_float(format_name)
         is_motion = getattr(data, "active_submit", None) == "motion" or is_motion_r16g16_float(format_name)
-        if is_motion:
-            self._fail(
-                "motion_vectors is delivered only via cpu_readback; "
-                "refusing to use the experimental DX12-CUDA import path"
-            )
+        active = getattr(data, "active_submit", None)
         is_depth = aov == OFFSCREEN_AOV_DEPTH_LINEAR or _is_r32_float_format(
             format_name, channels=channels_i, aov=aov
         )
@@ -1506,6 +1544,12 @@ class O3DERenderer(BaseRenderer):
                 self._write_env_device_staging_slice(data, "rgb_hdr", rgb)
             copied["_device_rgb_hdr"] = True
             return copied
+        if is_motion:
+            return self._device_staging_motion(data, copied, tensor, format_name)
+        if active == "albedo" or (is_albedo_r8g8b8a8_unorm(format_name) and active == "albedo"):
+            return self._device_staging_albedo(data, copied, tensor, format_name)
+        if active == "normals" or is_normals_r10g10b10a2_unorm(format_name):
+            return self._device_staging_normals(data, copied, tensor, format_name)
         if is_seg:
             return self._device_staging_segmentation(data, copied, tensor, format_name, aov)
         if is_depth:
@@ -1523,6 +1567,114 @@ class O3DERenderer(BaseRenderer):
         if "rgb" in data.kinds:
             self._write_env_device_staging_slice(data, "rgb", rgba[..., :3].contiguous())
         copied["_device_rgba"] = True
+        return copied
+
+
+    def _device_staging_motion(
+        self,
+        data: O3DERenderData,
+        copied: dict[str, Any],
+        tensor: Any,
+        format_name: str,
+    ) -> dict[str, Any]:
+        import torch
+
+        if not is_motion_r16g16_float(format_name):
+            self._fail(
+                "motion_vectors requires R16G16_FLOAT MotionVectorPass.MotionVectorOutput, "
+                f"got format={format_name!r}; refusing to invent a motion buffer"
+            )
+        sample_count = copied.get("sample_count") or copied.get("sampleCount")
+        if sample_count not in (None, 1, 1.0):
+            self._fail(f"motion_vectors sample_count must be 1 (A.17), got {sample_count}; fail-closed")
+        vecs = tensor
+        if vecs.ndim != 3 or int(vecs.shape[-1]) != 2:
+            self._fail(f"motion_vectors device tensor must be HxWx2, got {tuple(vecs.shape)}")
+        if vecs.dtype == torch.float16:
+            vecs = vecs.to(dtype=torch.float32)
+        elif vecs.dtype != torch.float32:
+            self._fail(f"motion_vectors unexpected dtype {vecs.dtype}; fail-closed")
+        finite = torch.isfinite(vecs)
+        if not finite.all():
+            if int(finite.sum().item()) == 0:
+                self._fail("motion_vectors all non-finite on device path; fail-closed")
+            vecs = torch.where(finite, vecs, torch.zeros_like(vecs))
+        if "motion_vectors" in data.kinds:
+            self._write_env_device_staging_slice(data, "motion_vectors", vecs.contiguous())
+        copied["_device_motion_vectors"] = True
+        return copied
+
+    def _device_staging_albedo(
+        self,
+        data: O3DERenderData,
+        copied: dict[str, Any],
+        tensor: Any,
+        format_name: str,
+    ) -> dict[str, Any]:
+        import torch
+
+        if not is_albedo_r8g8b8a8_unorm(format_name):
+            self._fail(
+                "albedo requires R8G8B8A8_UNORM OpaquePass.Forward.AlbedoOutput, "
+                f"got format={format_name!r}; refusing to invent an albedo buffer"
+            )
+        sample_count = copied.get("sample_count") or copied.get("sampleCount")
+        if sample_count not in (None, 1, 1.0):
+            self._fail(f"albedo sample_count must be 1 (A.17), got {sample_count}; fail-closed")
+        albedo = tensor
+        if albedo.ndim != 3 or int(albedo.shape[-1]) < 3:
+            self._fail(f"albedo device tensor must be HWC with >=3 channels, got {tuple(albedo.shape)}")
+        if int(albedo.shape[-1]) == 3:
+            alpha = torch.full((*albedo.shape[:2], 1), 255, dtype=albedo.dtype, device=albedo.device)
+            albedo = torch.cat([albedo, alpha], dim=-1)
+        elif int(albedo.shape[-1]) > 4:
+            albedo = albedo[..., :4].contiguous()
+        if "albedo" in data.kinds:
+            self._write_env_device_staging_slice(data, "albedo", albedo.contiguous())
+        copied["_device_albedo"] = True
+        return copied
+
+    def _device_staging_normals(
+        self,
+        data: O3DERenderData,
+        copied: dict[str, Any],
+        tensor: Any,
+        format_name: str,
+    ) -> dict[str, Any]:
+        import torch
+
+        if not is_normals_r10g10b10a2_unorm(format_name):
+            self._fail(
+                "normals requires R10G10B10A2_UNORM OpaquePass.Forward.NormalOutput, "
+                f"got format={format_name!r}; refusing to invent normals"
+            )
+        sample_count = copied.get("sample_count") or copied.get("sampleCount")
+        if sample_count not in (None, 1, 1.0):
+            self._fail(f"normals sample_count must be 1 (A.17), got {sample_count}; fail-closed")
+        packed = tensor
+        if packed.ndim == 3 and int(packed.shape[-1]) == 1:
+            packed = packed[..., 0]
+        if packed.ndim != 2:
+            self._fail(f"normals packed device tensor must be HxW uint32, got {tuple(packed.shape)}")
+        vals = packed.to(dtype=torch.int64)
+        x = ((vals >> 0) & 0x3FF).to(torch.float32)
+        y = ((vals >> 10) & 0x3FF).to(torch.float32)
+        fx = x / 1023.0 * 2.0 - 1.0
+        fy = y / 1023.0 * 2.0 - 1.0
+        abs_sum = fx.abs() + fy.abs()
+        nz = 1.0 - abs_sum
+        neg = nz < 0
+        sx = torch.where(fx >= 0, torch.ones_like(fx), -torch.ones_like(fx))
+        sy = torch.where(fy >= 0, torch.ones_like(fy), -torch.ones_like(fy))
+        nx2 = torch.where(neg, (1.0 - fy.abs()) * sx, fx)
+        ny2 = torch.where(neg, (1.0 - fx.abs()) * sy, fy)
+        normals = torch.stack([nx2, ny2, nz], dim=-1)
+        normals = torch.nn.functional.normalize(normals, dim=-1)
+        if not torch.isfinite(normals).all():
+            self._fail("normals contains non-finite values after decode; fail-closed")
+        if "normals" in data.kinds:
+            self._write_env_device_staging_slice(data, "normals", normals.contiguous())
+        copied["_device_normals"] = True
         return copied
 
     def _device_staging_depth(
@@ -1639,23 +1791,37 @@ class O3DERenderer(BaseRenderer):
         return copied
 
     def _remap_ids_torch(self, written: Any, mapping: dict[Any, Any]) -> Any:
+        """Match CPU ``remap_object_ids``: BACKGROUND=0, UNLABELLED=1, mapped ids from 2.
+
+        Clear/miss (non-positive) stay BACKGROUND. Positive ids missing from *mapping*
+        become UNLABELLED — never BACKGROUND — including when *mapping* is empty.
+        """
         import torch
+        from isaaclab_o3de.scene_import.segmentation_labels import BACKGROUND_ID, UNLABELLED_ID
 
         if written.dtype not in (torch.int32, torch.int64, torch.uint32):
             written = written.to(torch.int32)
+        out = torch.empty_like(written, dtype=torch.int32)
+        zero = written == 0
+        out = torch.where(zero, torch.full_like(out, int(BACKGROUND_ID)), out)
+        nonzero = ~zero
+        if not bool(nonzero.any()):
+            return out
+        # Default all positive ids to UNLABELLED, then overwrite hits from the LUT.
+        out = torch.where(nonzero, torch.full_like(out, int(UNLABELLED_ID)), out)
         if not mapping:
-            return torch.zeros_like(written)
+            return out
         keys = [int(key) for key in mapping.keys()]
         vals = [int(mapping[key]) for key in mapping.keys()]
         max_id = max(keys)
-        lut = torch.zeros(max_id + 1, dtype=written.dtype, device=written.device)
+        lut = torch.full((max_id + 1,), int(UNLABELLED_ID), dtype=torch.int32, device=written.device)
         lut[torch.tensor(keys, device=written.device, dtype=torch.int64)] = torch.tensor(
-            vals, device=written.device, dtype=written.dtype
+            vals, device=written.device, dtype=torch.int32
         )
         clamped = written.long()
-        valid = (clamped >= 0) & (clamped < lut.numel())
-        out = torch.zeros_like(written)
-        out = torch.where(valid, lut[clamped.clamp(min=0)], out)
+        in_range = nonzero & (clamped >= 0) & (clamped < lut.numel())
+        mapped = lut[clamped.clamp(min=0, max=max_id)]
+        out = torch.where(in_range, mapped, out)
         return out
 
     def set_vram_probe(self, probe: Any) -> None:
@@ -1981,6 +2147,26 @@ class O3DERenderer(BaseRenderer):
         self._mapping_proof = proof
         if hasattr(ctx, "register_mapped_scene_binding"):
             ctx.register_mapped_scene_binding(binding, proof)
+        # Segmentation joins need RobotMapping. build_auto_objects already loaded
+        # per-manifest mappings for materials; re-bind the unique manifest here so
+        # semantic/instance Host paths do not require a separate manual bind.
+        manifests: list[str] = []
+        for item in proof or []:
+            for visual in (item.get("visuals") or []):
+                manifest = visual.get("manifest")
+                if manifest and manifest not in manifests:
+                    manifests.append(str(manifest))
+        if len(manifests) == 1:
+            from isaaclab_o3de.scene_import.native_material_payload import load_robot_mapping
+
+            self.bind_robot_mapping(load_robot_mapping(manifests[0]))
+        elif len(manifests) > 1:
+            logger.warning(
+                "O3DERenderer mapped scene has %s robot-mapping manifests; "
+                "leaving RobotMapping unbound (segmentation stays fail-closed until "
+                "bind_robot_mapping is called with a combined mapping)",
+                len(manifests),
+            )
         logger.info(
             "O3DERenderer prepared mapped scene generation=%s objects=%s ticks=%s",
             generation,
@@ -2038,7 +2224,13 @@ class O3DERenderer(BaseRenderer):
         view_id = self._next_view_id
         self._next_view_id += 1
         try:
-            ctx.create_offscreen_view(view_id, width, height)
+            template = str(getattr(self.cfg, 'offscreen_pipeline_template', 'IsaacLabOffscreenRT') or '').strip()
+            if not template:
+                self._fail(
+                    'offscreen_pipeline_template is empty; refusing to fall back to '
+                    'MainPipelineRenderToTexture (transient Output breaks DX12 shared export)'
+                )
+            ctx.create_offscreen_view(view_id, width, height, template)
         except Exception as exc:  # noqa: BLE001
             self._fail(f"create_offscreen_view failed: {type(exc).__name__}: {exc}")
         render_data = O3DERenderData(
@@ -2449,6 +2641,23 @@ class O3DERenderer(BaseRenderer):
             submissions.append(("segmentation", OFFSCREEN_AOV_SEGMENTATION_ID))
         if not submissions:
             self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
+        if self._experimental_dx12_cuda():
+            bad = experimental_dx12_cuda_unsupported_kinds(data.kinds)
+            if bad:
+                self._fail(
+                    "experimental_nvidia_dx12_cuda=True but requested kinds "
+                    f"{list(bad)} are outside the DX12-CUDA device support surface; "
+                    "fail-closed rather than silently fall back to CPU readback"
+                )
+            if needs_segmentation_aov(data.kinds) and (
+                bool(self.cfg.colorize_semantic_segmentation)
+                or bool(self.cfg.colorize_instance_segmentation)
+            ):
+                self._fail(
+                    "experimental_nvidia_dx12_cuda does not implement GPU colorize for segmentation; "
+                    "set colorize_semantic_segmentation/colorize_instance_segmentation=False "
+                    "or disable the experimental switch; refusing CPU colorize while claiming device success"
+                )
         data.filled_env_slices.clear()
         data.staging_by_kind.clear()
         data.device_staging_by_kind.clear()
@@ -3598,8 +3807,40 @@ class O3DERenderer(BaseRenderer):
         if getattr(data, "active_submit", None) == "albedo" or (
             is_albedo_r8g8b8a8_unorm(format_name) and getattr(data, "active_submit", None) == "albedo"
         ):
+            if self._experimental_dx12_cuda():
+                if "_device_albedo" not in copied:
+                    self._fail(
+                        "experimental_nvidia_dx12_cuda albedo import did not produce device staging; fail-closed"
+                    )
+                if format_name and not is_albedo_r8g8b8a8_unorm(format_name):
+                    self._fail(
+                        "albedo requires R8G8B8A8_UNORM OpaquePass.Forward.AlbedoOutput, "
+                        f"got format={format_name!r}; refusing to invent an albedo buffer"
+                    )
+                sample_count = copied.get("sample_count") or copied.get("sampleCount")
+                if sample_count not in (None, 1, 1.0):
+                    self._fail(
+                        f"albedo sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+                    )
+                return
             return self._copy_staging_albedo(data, copied)
         if getattr(data, "active_submit", None) == "normals" or is_normals_r10g10b10a2_unorm(format_name):
+            if self._experimental_dx12_cuda():
+                if "_device_normals" not in copied:
+                    self._fail(
+                        "experimental_nvidia_dx12_cuda normals import did not produce device staging; fail-closed"
+                    )
+                if format_name and not is_normals_r10g10b10a2_unorm(format_name):
+                    self._fail(
+                        "normals requires R10G10B10A2_UNORM OpaquePass.Forward.NormalOutput, "
+                        f"got format={format_name!r}; refusing to treat packed normals as float32"
+                    )
+                sample_count = copied.get("sample_count") or copied.get("sampleCount")
+                if sample_count not in (None, 1, 1.0):
+                    self._fail(
+                        f"normals sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+                    )
+                return
             return self._copy_staging_normals(data, copied)
         if getattr(data, "active_submit", None) == "albedo" or "_cpu_albedo" in copied:
             if not is_albedo_r8g8b8a8_unorm(format_name) and not format_name:

@@ -444,6 +444,15 @@ class O3DERendererCfg(RendererCfg):
     frame_transport: Literal["cpu_readback"] = "cpu_readback"
     """Only CPU readback is supported. This field is not extended with zero_copy."""
 
+    offscreen_pipeline_template: str = "IsaacLabOffscreenRT"
+    """Product offscreen root pass template.
+
+    Must be ``IsaacLabOffscreenRT`` so the root Output is an imported AttachmentImage
+    (required by the non-default DX12 shared-export path). Empty / other values that
+    fall back to ``MainPipelineRenderToTexture`` leave a transient Output and make
+    ``experimental_nvidia_dx12_cuda`` fail-closed.
+    """
+
     experimental_nvidia_dx12_cuda: bool = False
     """Independent non-default NVIDIA DX12 shared-handle CUDA import switch.
 

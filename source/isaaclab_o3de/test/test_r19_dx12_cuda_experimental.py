@@ -69,3 +69,21 @@ def test_wait_params_matches_official_144_byte_layout():
     wait.flags = 0
     assert wait.params.fence.value == 1
     assert wait.flags == 0
+
+
+def test_experimental_support_surface_refuses_motion_albedo_normals_hdr():
+    from isaaclab_o3de.renderers.o3de_renderer import experimental_dx12_cuda_unsupported_kinds
+
+    assert experimental_dx12_cuda_unsupported_kinds(("rgb",)) == ()
+    assert "motion_vectors" in experimental_dx12_cuda_unsupported_kinds(("rgb", "motion_vectors"))
+    assert set(experimental_dx12_cuda_unsupported_kinds(("albedo", "normals", "rgb_hdr"))) == {
+        "albedo",
+        "normals",
+        "rgb_hdr",
+    }
+
+
+def test_experimental_cfg_docs_remain_non_default():
+    cfg = O3DERendererCfg(experimental_nvidia_dx12_cuda=True)
+    assert cfg.frame_transport == "cpu_readback"
+    assert cfg.experimental_nvidia_dx12_cuda is True

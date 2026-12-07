@@ -89,6 +89,10 @@ def itemsize_for_format(format_name: str) -> int:
         return 1
     if "R16G16B16A16" in name:
         return 2
+    if "R16G16_FLOAT" in name or name.endswith("R16G16FLOAT") or "R16G16FLOAT" in name.replace("_", ""):
+        return 2
+    if "R10G10B10A2" in name:
+        return 4
     if name in {"R32_FLOAT", "D32_FLOAT", "R32_UINT", "R32_SINT"} or "R32_" in name:
         return 4
     raise CudaDriverError(f"unsupported export format: {format_name!r}")
@@ -100,6 +104,10 @@ def typestr_for_format(format_name: str) -> str:
         return "|u1"
     if "R16G16B16A16" in name:
         return "<f2"
+    if "R16G16_FLOAT" in name or "R16G16FLOAT" in name.replace("_", ""):
+        return "<f2"
+    if "R10G10B10A2" in name:
+        return "<u4"
     if name in {"R32_UINT"}:
         return "<u4"
     if name in {"R32_FLOAT", "D32_FLOAT"} or "R32_FLOAT" in name:

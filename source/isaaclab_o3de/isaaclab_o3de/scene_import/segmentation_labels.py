@@ -304,12 +304,19 @@ def join_native_visual(native_path: str, visual_index: int, instance_entries: li
     """Join one Native Host visual to a baked instance entry.
 
     ``visual_index=0`` is a legal index and must not be treated as missing.
-    The verified rule is: the native owner path is a prefix of the mapping
-    ``prim_path``, and the remainder starts with ``visuals/``.
+
+    Rules (first match wins):
+    1. Native owner path is a prefix of the mapping ``prim_path``, and the
+       remainder starts with ``visuals/`` (kit-relative hosts such as
+       ``/cartpole/cart`` → ``/cartpole/cart/visuals/...``).
+    2. Native path's final segment equals the mapping folder immediately above
+       ``visuals/`` in ``prim_path`` (Lab published-body hosts such as
+       ``/World/envs/env_0/Robot/cart`` → ``/cartpole/cart/visuals/...``).
     """
 
     path = str(native_path or "")
     wanted = int(visual_index)
+    native_tail = path.rstrip("/").rsplit("/", 1)[-1] if path else ""
     for entry in instance_entries:
         raw_visual_index = entry.get("visual_index")
         if raw_visual_index is None:
@@ -324,6 +331,11 @@ def join_native_visual(native_path: str, visual_index: int, instance_entries: li
         prefix = path.rstrip("/") + "/"
         if prim.startswith(prefix) and prim[len(prefix):].startswith("visuals/"):
             return {"entry": entry, "rule": "native_owner_path_is_prefix_of_mapping_prim_path"}
+        parts = [part for part in prim.split("/") if part]
+        if native_tail and "visuals" in parts:
+            visuals_i = parts.index("visuals")
+            if visuals_i > 0 and parts[visuals_i - 1] == native_tail:
+                return {"entry": entry, "rule": "native_tail_matches_mapping_link_above_visuals"}
     return None
 
 
