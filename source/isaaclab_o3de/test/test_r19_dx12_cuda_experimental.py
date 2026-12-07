@@ -25,22 +25,21 @@ from isaaclab_o3de.renderers.dx12_cuda_import import (
 pytestmark = [pytest.mark.unit, pytest.mark.kitless]
 
 
-def test_experimental_switch_defaults_false_and_transport_stays_cpu_readback():
+def test_product_default_is_dx12_gpu_copy_with_synced_switch():
     cfg = O3DERendererCfg()
+    assert cfg.frame_transport == "dx12_gpu_copy"
+    assert cfg.experimental_nvidia_dx12_cuda is True
+
+
+def test_rejects_zero_copy_transport():
+    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'"):
+        O3DERendererCfg(frame_transport="zero_copy")
+
+
+def test_force_cpu_readback_syncs_historical_switch_off():
+    cfg = O3DERendererCfg(frame_transport="cpu_readback")
     assert cfg.frame_transport == "cpu_readback"
     assert cfg.experimental_nvidia_dx12_cuda is False
-    assert cfg.experimental_nvidia_dx12_cuda is not True
-
-
-def test_rejects_zero_copy_transport_even_when_experimental_switch_is_on():
-    with pytest.raises(ValueError, match="frame_transport other than cpu_readback"):
-        O3DERendererCfg(frame_transport="zero_copy", experimental_nvidia_dx12_cuda=True)
-
-
-def test_experimental_switch_can_be_enabled_without_changing_transport():
-    cfg = O3DERendererCfg(experimental_nvidia_dx12_cuda=True)
-    assert cfg.experimental_nvidia_dx12_cuda is True
-    assert cfg.frame_transport == "cpu_readback"
 
 
 def test_itemsize_and_typestr_for_known_formats():
@@ -71,19 +70,15 @@ def test_wait_params_matches_official_144_byte_layout():
     assert wait.flags == 0
 
 
-def test_experimental_support_surface_refuses_motion_albedo_normals_hdr():
+def test_dx12_support_surface_covers_delivered_kinds():
     from isaaclab_o3de.renderers.o3de_renderer import experimental_dx12_cuda_unsupported_kinds
 
     assert experimental_dx12_cuda_unsupported_kinds(("rgb",)) == ()
-    assert "motion_vectors" in experimental_dx12_cuda_unsupported_kinds(("rgb", "motion_vectors"))
-    assert set(experimental_dx12_cuda_unsupported_kinds(("albedo", "normals", "rgb_hdr"))) == {
-        "albedo",
-        "normals",
-        "rgb_hdr",
-    }
+    assert experimental_dx12_cuda_unsupported_kinds(("rgb", "motion_vectors")) == ()
+    assert experimental_dx12_cuda_unsupported_kinds(("albedo", "normals", "rgb_hdr")) == ()
 
 
-def test_experimental_cfg_docs_remain_non_default():
-    cfg = O3DERendererCfg(experimental_nvidia_dx12_cuda=True)
+def test_force_cpu_cfg_is_explicit():
+    cfg = O3DERendererCfg(frame_transport="cpu_readback")
     assert cfg.frame_transport == "cpu_readback"
-    assert cfg.experimental_nvidia_dx12_cuda is True
+    assert cfg.experimental_nvidia_dx12_cuda is False

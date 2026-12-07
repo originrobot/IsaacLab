@@ -89,8 +89,9 @@ Phase 1 contract (do not weaken):
   Each field names its measured source. GPU timestamps are explicit
   unmeasured fields (the Native Host does not expose them; this round
   does not rebuild the ``.pyd``). Viewer CPU observation spans are not
-  used and are not interpreted as image zero-copy. ``frame_transport``
-  remains ``cpu_readback``.
+  used and are not interpreted as image zero-copy. Product default
+  ``frame_transport`` is ``dx12_gpu_copy`` (GPU blit + shared import; not zero-copy),
+  with ``cpu_readback`` as force / fallback.
 
 * R15 / PTC-41 renders multiple Cameras (including different
   resolutions) through ordered serial ``render_batch``: each Camera
@@ -1356,7 +1357,7 @@ def query_vram_usage_mb(probe: Any | None = None) -> dict[str, Any]:
 
 
 class O3DERenderer(BaseRenderer):
-    """Phase 1 / 1b / R15 O3DE RTX-standard renderer: synchronous CPU readback, serial View, multi-camera batch."""
+    """Phase 1 / 1b / R15 O3DE RTX-standard renderer: DX12 GPU copy default, CPU fallback, serial View, multi-camera batch."""
 
     def __init__(
         self,
@@ -1417,6 +1418,13 @@ class O3DERenderer(BaseRenderer):
         self._last_host_pose_by_view: dict[int, tuple[tuple[float, ...], tuple[float, ...]]] = {}
         self.timing_ledgers: list[dict[str, Any]] = []
         self.last_frame_ledger: dict[str, Any] | None = None
+        # Product default prefers DX12 GPU copy; sticky CPU fallback after a
+        # create/submit/export/import failure. Never claim GPU success with CPU pixels.
+        self._transport_fallback_to_cpu: bool = False
+        self._transport_fallback_reason: str | None = None
+        self._shared_export_capture_ids: set[int] = set()
+        # Test-only: force shared-import failure so Host/kitless can prove fallback.
+        self._inject_force_gpu_import_failure: bool = False
 
     def _fail(self, reason: str, *, sticky: bool = True) -> None:
         if sticky:
@@ -1483,8 +1491,26 @@ class O3DERenderer(BaseRenderer):
         )
         raise AssertionError("unreachable")
 
+    def _prefer_dx12_gpu_copy(self) -> bool:
+        """True when product cfg asks for DX12 GPU copy (not a force-CPU session)."""
+        return str(getattr(self.cfg, "frame_transport", "dx12_gpu_copy")) == "dx12_gpu_copy"
+
     def _experimental_dx12_cuda(self) -> bool:
-        return bool(getattr(self.cfg, "experimental_nvidia_dx12_cuda", False))
+        """Historical name: prefer DX12 shared-import path (ignores sticky fallback)."""
+        return self._prefer_dx12_gpu_copy()
+
+    def _use_dx12_gpu_copy(self) -> bool:
+        """True when this submit should still attempt the DX12 GPU path."""
+        return self._prefer_dx12_gpu_copy() and not self._transport_fallback_to_cpu
+
+    def _mark_transport_fallback(self, reason: str) -> None:
+        reason = str(reason)
+        if not self._transport_fallback_to_cpu:
+            self._transport_fallback_to_cpu = True
+            self._transport_fallback_reason = reason
+            logger.warning("O3DERenderer falling back to CPU readback: %s", reason)
+        elif not self._transport_fallback_reason:
+            self._transport_fallback_reason = reason
 
     def _release_shared_export(self, capture_id: int | None) -> None:
         if capture_id is None:
@@ -1504,7 +1530,7 @@ class O3DERenderer(BaseRenderer):
         if env_idx < 0 or env_idx >= instance_count:
             self._fail(f"staging env_idx={env_idx} is outside instance_count={instance_count}")
         if not torch.is_tensor(image):
-            self._fail(f"experimental device staging for kind {kind!r} requires a torch CUDA tensor")
+            self._fail(f"device staging for kind {kind!r} requires a torch CUDA tensor")
         tensor = image.contiguous()
         if tensor.ndim == 2:
             tensor = tensor.unsqueeze(-1)
@@ -1550,10 +1576,10 @@ class O3DERenderer(BaseRenderer):
                 except Exception:  # noqa: BLE001
                     pass
             self._release_shared_export(capture_id)
-            self._fail(
-                "experimental_nvidia_dx12_cuda import failed; refusing to fall back to CPU readback: "
+            raise O3DERendererError(
+                "dx12_gpu_copy import failed; caller may fall back to CPU readback: "
                 f"{type(exc).__name__}: {exc}"
-            )
+            ) from exc
         if imported is not None:
             try:
                 imported.close()
@@ -1569,7 +1595,7 @@ class O3DERenderer(BaseRenderer):
 
         tensor = copied.get("_device_tensor")
         if not torch.is_tensor(tensor):
-            self._fail("experimental shared export did not produce a CUDA tensor; fail-closed")
+            self._fail("shared export did not produce a CUDA tensor; fail-closed")
         format_name = str(copied.get("format") or copied.get("format_name") or "")
         aov = int(copied.get("aov") or 0)
         channels_i = copied.get("channels")
@@ -2704,22 +2730,22 @@ class O3DERenderer(BaseRenderer):
             submissions.append(("segmentation", OFFSCREEN_AOV_SEGMENTATION_ID))
         if not submissions:
             self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
-        if self._experimental_dx12_cuda():
+        if self._use_dx12_gpu_copy():
             bad = experimental_dx12_cuda_unsupported_kinds(data.kinds)
             if bad:
+                # Outside the GPU support surface: fail-closed (do not fake with CPU pixels
+                # under a GPU claim). Force CPU via frame_transport if CPU delivery is wanted.
                 self._fail(
-                    "experimental_nvidia_dx12_cuda=True but requested kinds "
+                    "frame_transport=dx12_gpu_copy but requested kinds "
                     f"{list(bad)} are outside the DX12-CUDA device support surface; "
-                    "fail-closed rather than silently fall back to CPU readback"
+                    "fail-closed (set frame_transport='cpu_readback' to force CPU)"
                 )
             if needs_segmentation_aov(data.kinds) and (
                 bool(self.cfg.colorize_semantic_segmentation)
                 or bool(self.cfg.colorize_instance_segmentation)
             ):
-                self._fail(
-                    "experimental_nvidia_dx12_cuda does not implement GPU colorize for segmentation; "
-                    "set colorize_semantic_segmentation/colorize_instance_segmentation=False "
-                    "or disable the experimental switch; refusing CPU colorize while claiming device success"
+                self._mark_transport_fallback(
+                    "GPU path does not implement segmentation colorize; falling back to CPU readback"
                 )
         data.filled_env_slices.clear()
         data.staging_by_kind.clear()
@@ -2993,19 +3019,22 @@ class O3DERenderer(BaseRenderer):
             extra["slot_name"] = self._inject_slot_name
         if self._inject_pass_hierarchy is not None:
             extra["pass_hierarchy"] = list(self._inject_pass_hierarchy)
-        if self._experimental_dx12_cuda() and not force_cpu_readback:
+        if self._use_dx12_gpu_copy() and not force_cpu_readback:
             name = "submit_offscreen_shared_export"
             if not self._host_has(name):
-                self._fail(
-                    "experimental_nvidia_dx12_cuda=True but Native Host API "
-                    "'submit_offscreen_shared_export' is missing; refusing to fall back to CPU readback"
+                self._mark_transport_fallback(
+                    "Native Host API 'submit_offscreen_shared_export' is missing"
                 )
-            try:
-                return int(self._host_call(name, int(view_id), int(aov), pin, **extra))
-            except O3DERendererError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                self._fail(f"{name} failed: {type(exc).__name__}: {exc}")
+            else:
+                try:
+                    capture_id = int(self._host_call(name, int(view_id), int(aov), pin, **extra))
+                    self._shared_export_capture_ids.add(int(capture_id))
+                    return capture_id
+                except O3DERendererError as exc:
+                    # Sticky renderer/host failure stays fatal; path unavailability falls back.
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._mark_transport_fallback(f"{name} failed: {type(exc).__name__}: {exc}")
         for name in ("submit", "submit_offscreen_readback"):
             if not self._host_has(name):
                 continue
@@ -3247,12 +3276,13 @@ class O3DERenderer(BaseRenderer):
         )
 
     def _poll_capture(self, capture_id: int) -> dict[str, Any] | None:
-        if self._experimental_dx12_cuda():
+        # Poll the API that matches how this capture_id was submitted.
+        if int(capture_id) in self._shared_export_capture_ids:
             name = "poll_offscreen_shared_export"
             if not self._host_has(name):
                 self._fail(
-                    "experimental_nvidia_dx12_cuda=True but Native Host API "
-                    "'poll_offscreen_shared_export' is missing; refusing to fall back to CPU readback"
+                    "shared-export capture is pending but Native Host API "
+                    "'poll_offscreen_shared_export' is missing"
                 )
             try:
                 info = self._host_call(name, int(capture_id))
@@ -3315,13 +3345,52 @@ class O3DERenderer(BaseRenderer):
                 f"frame pin mismatch: prepared {expected} vs readback {returned_pin}; fail-closed"
             )
         cpu_t0 = time.perf_counter()
-        if self._experimental_dx12_cuda():
-            copied = self._import_shared_export_staging(capture_id, data, info)
+        used_gpu = False
+        if int(capture_id) in self._shared_export_capture_ids:
+            if self._inject_force_gpu_import_failure:
+                self._release_shared_export(capture_id)
+                self._shared_export_capture_ids.discard(int(capture_id))
+                self._mark_transport_fallback("injected shared-import failure")
+                copied = self._resubmit_cpu_after_shared_failure(
+                    data,
+                    capture_id=int(capture_id),
+                    expected_pin=expected,
+                    prior_tick_count=int(tick_count),
+                    prior_tick_wall_s=float(tick_wall_s),
+                    prior_wait_wall_s=float(readback_wait_wall_s),
+                    prior_native_wall_s=tick_native_wall_s,
+                )
+                # Helper already appended ledger and set completed_pin/staging.
+                return
+            try:
+                copied = self._import_shared_export_staging(capture_id, data, info)
+                used_gpu = True
+            except O3DERendererError as exc:
+                # Only driver/import failures are fallback-worthy. Descriptor / value-domain
+                # fail-closed from staging conversion must stay fatal.
+                if "import failed; caller may fall back" not in str(exc):
+                    self._shared_export_capture_ids.discard(int(capture_id))
+                    raise
+                self._shared_export_capture_ids.discard(int(capture_id))
+                self._mark_transport_fallback(str(exc))
+                copied = self._resubmit_cpu_after_shared_failure(
+                    data,
+                    capture_id=int(capture_id),
+                    expected_pin=expected,
+                    prior_tick_count=int(tick_count),
+                    prior_tick_wall_s=float(tick_wall_s),
+                    prior_wait_wall_s=float(readback_wait_wall_s),
+                    prior_native_wall_s=tick_native_wall_s,
+                )
+                return
+            finally:
+                self._shared_export_capture_ids.discard(int(capture_id))
         else:
             copied = self._copy_staging(capture_id, data)
         cpu_copy_wall_s = time.perf_counter() - cpu_t0
         self._verify_descriptor(data, copied)
         data.completed_pin = dict(expected)
+        transport = "dx12_gpu_copy" if used_gpu else "cpu_readback"
         data.pending_capture_ledgers.append(
             make_capture_ledger(
                 capture_id=int(capture_id),
@@ -3333,8 +3402,114 @@ class O3DERenderer(BaseRenderer):
                 readback_wait_wall_s=float(readback_wait_wall_s),
                 cpu_copy_wall_s=float(cpu_copy_wall_s),
                 tick_native_wall_s=tick_native_wall_s,
+                frame_transport=transport,
             )
         )
+
+    def _resubmit_cpu_after_shared_failure(
+        self,
+        data: O3DERenderData,
+        *,
+        capture_id: int,
+        expected_pin: dict[str, Any],
+        prior_tick_count: int,
+        prior_tick_wall_s: float,
+        prior_wait_wall_s: float,
+        prior_native_wall_s: float | None,
+    ) -> dict[str, Any]:
+        """Re-submit the same pin/AOV via CPU readback after a shared-import failure.
+
+        Records a CPU ledger and must not leave device staging from the failed GPU attempt.
+        """
+        data.device_staging_by_kind.clear()
+        view_id = int(data.view_ids[0])
+        pin = dict(expected_pin)
+        submit_kind = getattr(data, "active_submit", None)
+        aov = OFFSCREEN_AOV_COLOR
+        slot_name = None
+        pass_hierarchy = None
+        if submit_kind == "depth":
+            aov = OFFSCREEN_AOV_DEPTH_LINEAR
+        elif submit_kind == "segmentation":
+            aov = OFFSCREEN_AOV_SEGMENTATION_ID
+        elif submit_kind == "hdr":
+            slot_name = _HDR_SLOT_NAME
+            pass_hierarchy = list(self._hdr_hierarchy_by_view.get(view_id) or [])
+        elif submit_kind == "motion":
+            slot_name = _MOTION_SLOT_NAME
+            pass_hierarchy = list(self._motion_hierarchy_by_view.get(view_id) or [])
+        elif submit_kind == "albedo":
+            slot_name = _ALBEDO_SLOT_NAME
+            pass_hierarchy = list(self._albedo_hierarchy_by_view.get(view_id) or [])
+        elif submit_kind == "normals":
+            slot_name = _NORMALS_SLOT_NAME
+            pass_hierarchy = list(self._normals_hierarchy_by_view.get(view_id) or [])
+        new_capture_id = self._submit_aov(
+            view_id,
+            pin,
+            aov,
+            slot_name=slot_name,
+            pass_hierarchy=pass_hierarchy,
+            force_cpu_readback=True,
+        )
+        data.pending_capture_id = int(new_capture_id)
+        # Wait using the same timeout budget as the original capture.
+        timeout = int(self.cfg.readback_timeout_ticks)
+        ctx = self._ensure_context()
+        ticks = 0
+        tick_wall_s = 0.0
+        native_wall_s = 0.0
+        native_available = prior_native_wall_s is not None
+        wait_t0 = time.perf_counter()
+        info = None
+        while ticks < timeout:
+            native_before = self._context_tick_native_total(ctx)
+            tick_t0 = time.perf_counter()
+            try:
+                self._host_call("tick")
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"NativeHost.Tick failed while waiting for CPU fallback readback: {type(exc).__name__}: {exc}")
+            tick_wall_s += time.perf_counter() - tick_t0
+            native_after = self._context_tick_native_total(ctx)
+            if native_before is not None and native_after is not None:
+                native_wall_s += max(0.0, native_after - native_before)
+                native_available = True
+            ticks += 1
+            if self._context_is_failed(ctx):
+                self._fail("Native Context entered FAILED while waiting for CPU fallback readback")
+            info = self._poll_capture(int(new_capture_id))
+            if info is not None:
+                break
+        wait_wall_s = time.perf_counter() - wait_t0
+        if info is None:
+            self._fail(
+                f"CPU fallback readback timed out after {timeout} ticks "
+                f"(capture_id={new_capture_id}, after shared-import failure on {capture_id})"
+            )
+        cpu_t0 = time.perf_counter()
+        copied = self._copy_staging(int(new_capture_id), data)
+        cpu_copy_wall_s = time.perf_counter() - cpu_t0
+        self._verify_descriptor(data, copied)
+        data.completed_pin = dict(expected_pin)
+        data.pending_capture_ledgers.append(
+            make_capture_ledger(
+                capture_id=int(new_capture_id),
+                view_id=view_id,
+                env_idx=int(data.staging_env_idx),
+                submit_kind=submit_kind,
+                tick_count=int(prior_tick_count) + int(ticks),
+                tick_wall_s=float(prior_tick_wall_s) + float(tick_wall_s),
+                readback_wait_wall_s=float(prior_wait_wall_s) + float(wait_wall_s),
+                cpu_copy_wall_s=float(cpu_copy_wall_s),
+                tick_native_wall_s=(
+                    (float(prior_native_wall_s) if prior_native_wall_s is not None else 0.0) + float(native_wall_s)
+                    if native_available
+                    else None
+                ),
+                frame_transport="cpu_readback",
+            )
+        )
+        return copied
 
     def _copy_staging(self, capture_id: int, data: O3DERenderData) -> dict[str, Any]:
         copied = None
@@ -3871,11 +4046,7 @@ class O3DERenderer(BaseRenderer):
         if getattr(data, "active_submit", None) == "albedo" or (
             is_albedo_r8g8b8a8_unorm(format_name) and getattr(data, "active_submit", None) == "albedo"
         ):
-            if self._experimental_dx12_cuda():
-                if "_device_albedo" not in copied:
-                    self._fail(
-                        "experimental_nvidia_dx12_cuda albedo import did not produce device staging; fail-closed"
-                    )
+            if "_device_albedo" in copied:
                 if format_name and not is_albedo_r8g8b8a8_unorm(format_name):
                     self._fail(
                         "albedo requires R8G8B8A8_UNORM OpaquePass.Forward.AlbedoOutput, "
@@ -3889,11 +4060,7 @@ class O3DERenderer(BaseRenderer):
                 return
             return self._copy_staging_albedo(data, copied)
         if getattr(data, "active_submit", None) == "normals" or is_normals_r10g10b10a2_unorm(format_name):
-            if self._experimental_dx12_cuda():
-                if "_device_normals" not in copied:
-                    self._fail(
-                        "experimental_nvidia_dx12_cuda normals import did not produce device staging; fail-closed"
-                    )
+            if "_device_normals" in copied:
                 if format_name and not is_normals_r10g10b10a2_unorm(format_name):
                     self._fail(
                         "normals requires R10G10B10A2_UNORM OpaquePass.Forward.NormalOutput, "
@@ -4015,6 +4182,14 @@ class O3DERenderer(BaseRenderer):
         if not data.pending_capture_ledgers:
             self._fail("read_output has no capture timing ledger; refusing to invent GPU or copy times")
         device = str(getattr(data.spec, "device", "cpu"))
+        used_gpu = bool(data.device_staging_by_kind) and not bool(data.staging_by_kind)
+        used_cpu = bool(data.staging_by_kind)
+        if used_gpu and used_cpu:
+            self._fail("device staging and CPU staging are both populated at ledger finalize; refusing mixed claim")
+        if used_gpu:
+            actual_transport = "dx12_gpu_copy"
+        else:
+            actual_transport = "cpu_readback"
         ledger = finalize_frame_ledger(
             list(data.pending_capture_ledgers),
             device_copy_wall_s=float(device_copy_wall_s),
@@ -4022,19 +4197,34 @@ class O3DERenderer(BaseRenderer):
             width=int(data.width),
             height=int(data.height),
             device=device,
+            frame_transport=actual_transport,
         )
-        if self._experimental_dx12_cuda():
-            ledger = dict(ledger)
-            ledger["experimental_nvidia_dx12_cuda"] = True
+        ledger = dict(ledger)
+        ledger["zero_copy"] = False
+        ledger["frame_transport"] = actual_transport
+        # cfg preference (synced with frame_transport), not "did this frame use GPU".
+        ledger["cfg_frame_transport"] = str(self.cfg.frame_transport)
+        ledger["experimental_nvidia_dx12_cuda"] = bool(self.cfg.experimental_nvidia_dx12_cuda)
+        notes = list(ledger.get("notes") or [])
+        if used_gpu:
             ledger["image_path"] = "dx12_cuda_shared_import"
-            ledger["zero_copy"] = False
-            ledger["frame_transport"] = "cpu_readback"
-            notes = list(ledger.get("notes") or [])
             notes.append(
-                "experimental_nvidia_dx12_cuda used DX12 shared-handle CUDA import; "
+                "dx12_gpu_copy used DX12 shared-handle CUDA import; "
                 "this is not attachment-resident zero-copy and does not close A.11."
             )
-            ledger["notes"] = notes
+        else:
+            # CPU forced or fallback: do not write image_path=false; omit the GPU path key.
+            ledger.pop("image_path", None)
+            if self._transport_fallback_to_cpu and self._prefer_dx12_gpu_copy():
+                ledger["transport_fallback"] = True
+                ledger["transport_fallback_reason"] = self._transport_fallback_reason
+                notes.append(
+                    "preferred dx12_gpu_copy but fell back to cpu_readback; "
+                    f"reason={self._transport_fallback_reason!r}"
+                )
+            else:
+                notes.append("cpu_readback path; not zero-copy.")
+        ledger["notes"] = notes
         data.last_frame_ledger = ledger
         self.last_frame_ledger = ledger
         self.timing_ledgers.append(ledger)
@@ -4043,7 +4233,7 @@ class O3DERenderer(BaseRenderer):
     def _copy_staging_to_device(self, data: O3DERenderData) -> None:
         """Copy renderer staging onto ``spec.device``. Never claims zero-copy.
 
-        The default path is CPU staging -> destination. The experimental DX12-CUDA
+        CPU staging -> destination is the force/fallback path. The DX12 GPU copy
         path copies a CUDA staging tensor to the destination and must not bounce
         through a CPU pixel buffer while claiming that path succeeded.
         """
@@ -4053,7 +4243,7 @@ class O3DERenderer(BaseRenderer):
         if data.device_staging_by_kind:
             if data.staging_by_kind:
                 self._fail(
-                    "experimental device staging and CPU staging are both populated; "
+                    "device staging and CPU staging are both populated; "
                     "refusing to mix paths"
                 )
             for kind, src in data.device_staging_by_kind.items():
@@ -4067,7 +4257,7 @@ class O3DERenderer(BaseRenderer):
                 torch_dest.copy_(src.to(device=torch_dest.device, dtype=torch_dest.dtype))
                 logger.debug(
                     "O3DERenderer copied kind=%s from DX12-CUDA device staging to spec.device=%s "
-                    "shape=%s (experimental_nvidia_dx12_cuda; not zero-copy)",
+                    "shape=%s (dx12_gpu_copy; not zero-copy)",
                     kind,
                     device,
                     tuple(src.shape),

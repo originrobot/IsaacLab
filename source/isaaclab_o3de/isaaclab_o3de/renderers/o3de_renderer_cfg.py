@@ -441,25 +441,35 @@ class O3DERendererCfg(RendererCfg):
     fail_closed: bool = True
     """Timeouts, format mismatches, and host faults must raise. This cannot be disabled."""
 
-    frame_transport: Literal["cpu_readback"] = "cpu_readback"
-    """Only CPU readback is supported. This field is not extended with zero_copy."""
+    frame_transport: Literal["dx12_gpu_copy", "cpu_readback"] = "dx12_gpu_copy"
+    """Product default transport: DirectX 12 GPU copy (blit + shared-handle CUDA import).
+
+    ``dx12_gpu_copy`` prefers the DX12 shared-export path and falls back to CPU
+    readback when that path is unavailable or fails. ``cpu_readback`` forces the
+    CPU path for tests, comparison, and troubleshooting. ``zero_copy`` remains
+    rejected: even the GPU path performs a GPU-side blit and is not
+    attachment-resident zero-copy.
+    """
 
     offscreen_pipeline_template: str = "IsaacLabOffscreenRT"
     """Product offscreen root pass template.
 
     Must be ``IsaacLabOffscreenRT`` so the root Output is an imported AttachmentImage
-    (required by the non-default DX12 shared-export path). Empty / other values that
-    fall back to ``MainPipelineRenderToTexture`` leave a transient Output and make
-    ``experimental_nvidia_dx12_cuda`` fail-closed.
+    (required by the DX12 shared-export path). Empty / other values that fall back
+    to ``MainPipelineRenderToTexture`` leave a transient Output and make the GPU
+    path unavailable (CPU readback fallback).
     """
 
-    experimental_nvidia_dx12_cuda: bool = False
-    """Independent non-default NVIDIA DX12 shared-handle CUDA import switch.
+    experimental_nvidia_dx12_cuda: bool = True
+    """DX12 shared-handle CUDA import path (product default; historical name kept).
 
-    Default is False. Enabling this does not change ``frame_transport``, does
-    not deliver attachment-resident zero-copy, and does not close appendix A.11.
-    The experimental path must fail-closed rather than silently fall back to
-    CPU pixels while claiming success.
+    Default True matches ``frame_transport="dx12_gpu_copy"``. Construction syncs
+    this flag to ``frame_transport`` so the two knobs cannot disagree: CPU force
+    sets it False; GPU default sets it True. This path still performs a GPU-side
+    blit, does not deliver attachment-resident zero-copy, and does not close
+    appendix A.11. On create / submit / export / import failure the renderer falls
+    back to CPU readback and records that in the ledger; it must not claim GPU
+    success with CPU pixels.
     """
 
     max_vram_mb: int = 16384
@@ -587,10 +597,17 @@ class O3DERendererCfg(RendererCfg):
     def _validate_phase1_cfg_fields(self) -> None:
         if self.async_rendering:
             raise ValueError("O3DERendererCfg.async_rendering=True is not supported; refusing to start.")
-        if self.frame_transport != "cpu_readback":
+        if self.frame_transport not in ("dx12_gpu_copy", "cpu_readback"):
             raise ValueError(
-                "O3DERendererCfg.frame_transport other than cpu_readback is not supported in Phase 1."
+                "O3DERendererCfg.frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'; "
+                "zero_copy and other values are not supported."
             )
+        # Keep the historical experimental switch aligned with frame_transport so
+        # product default and force-CPU cannot fight each other.
+        if self.frame_transport == "cpu_readback":
+            self.experimental_nvidia_dx12_cuda = False
+        else:
+            self.experimental_nvidia_dx12_cuda = True
         if self.headless:
             raise ValueError(
                 "O3DERendererCfg.headless=True remains fail-closed in Phase 1. "

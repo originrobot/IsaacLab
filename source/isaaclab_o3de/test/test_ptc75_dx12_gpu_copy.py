@@ -29,10 +29,13 @@ pytestmark = [pytest.mark.unit, pytest.mark.kitless]
 
 def test_switch_defaults_and_transport_contract():
     cfg = O3DERendererCfg()
-    assert cfg.experimental_nvidia_dx12_cuda is False
-    assert cfg.frame_transport == "cpu_readback"
-    with pytest.raises(ValueError, match="frame_transport other than cpu_readback"):
-        O3DERendererCfg(frame_transport="zero_copy", experimental_nvidia_dx12_cuda=True)
+    assert cfg.frame_transport == "dx12_gpu_copy"
+    assert cfg.experimental_nvidia_dx12_cuda is True
+    forced = O3DERendererCfg(frame_transport="cpu_readback")
+    assert forced.frame_transport == "cpu_readback"
+    assert forced.experimental_nvidia_dx12_cuda is False
+    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'"):
+        O3DERendererCfg(frame_transport="zero_copy")
 
 
 def test_support_surface_partition_covers_delivered_kinds():

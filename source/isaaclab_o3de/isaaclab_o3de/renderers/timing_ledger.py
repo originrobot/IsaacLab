@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Any
 
 FRAME_TRANSPORT_CPU_READBACK = "cpu_readback"
+FRAME_TRANSPORT_DX12_GPU_COPY = "dx12_gpu_copy"
 
 GPU_UNMEASURED_REASON = (
     "Native Host does not expose GPU timestamps this round; R17 is Python-only "
@@ -96,6 +97,7 @@ def make_capture_ledger(
     readback_wait_wall_s: float,
     cpu_copy_wall_s: float,
     tick_native_wall_s: float | None = None,
+    frame_transport: str = FRAME_TRANSPORT_CPU_READBACK,
 ) -> dict[str, Any]:
     """Build a per-submit / per-AOV ledger. Device copy is filled later."""
     tick_native = (
@@ -121,7 +123,7 @@ def make_capture_ledger(
             source=DEVICE_COPY_SOURCE,
         ),
         "gpu_time": gpu_unmeasured(),
-        "frame_transport": FRAME_TRANSPORT_CPU_READBACK,
+        "frame_transport": str(frame_transport),
         "zero_copy": False,
         "viewer_observation_spans_used": False,
         "notes": [
@@ -139,6 +141,7 @@ def finalize_frame_ledger(
     width: int,
     height: int,
     device: str,
+    frame_transport: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-AOV ledgers and attach the measured device-copy span."""
     tick_count = sum(int(item.get("tick_count") or 0) for item in captures)
@@ -169,6 +172,19 @@ def finalize_frame_ledger(
         copied = dict(item)
         copied["device_copy"] = measured_span(device_copy_wall_s, DEVICE_COPY_SOURCE)
         finalized_captures.append(copied)
+    if frame_transport is None:
+        transports = {
+            str(item.get("frame_transport") or FRAME_TRANSPORT_CPU_READBACK) for item in finalized_captures
+        }
+        if len(transports) == 1:
+            resolved_transport = next(iter(transports))
+        elif FRAME_TRANSPORT_DX12_GPU_COPY in transports and FRAME_TRANSPORT_CPU_READBACK in transports:
+            # Mixed captures in one frame: report CPU because GPU-only claim would be false.
+            resolved_transport = FRAME_TRANSPORT_CPU_READBACK
+        else:
+            resolved_transport = FRAME_TRANSPORT_CPU_READBACK
+    else:
+        resolved_transport = str(frame_transport)
     return {
         "kinds": list(kinds),
         "width": int(width),
@@ -183,7 +199,7 @@ def finalize_frame_ledger(
         "cpu_copy": measured_span(cpu_wall, CPU_COPY_SOURCE),
         "device_copy": measured_span(device_copy_wall_s, DEVICE_COPY_SOURCE),
         "gpu_time": gpu_unmeasured(),
-        "frame_transport": FRAME_TRANSPORT_CPU_READBACK,
+        "frame_transport": resolved_transport,
         "zero_copy": False,
         "viewer_observation_spans_used": False,
         "notes": [

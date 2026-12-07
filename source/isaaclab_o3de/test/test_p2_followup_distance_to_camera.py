@@ -195,4 +195,4 @@ def test_distance_to_camera_is_declared_after_host_formula_close():
     assert cfg.headless is False
     with pytest.raises(ValueError, match="headless=True remains fail-closed"):
         O3DERendererCfg(headless=True)
-    assert cfg.frame_transport == "cpu_readback"
+    assert cfg.frame_transport == "dx12_gpu_copy"

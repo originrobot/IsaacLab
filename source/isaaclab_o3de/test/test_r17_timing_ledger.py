@@ -81,10 +81,11 @@ def test_timing_ledger_keeps_cpu_device_copy_when_spec_device_is_cuda_like():
     renderer.close()
 
 
-def test_default_frame_transport_is_cpu_readback_and_zero_copy_is_rejected():
+def test_default_frame_transport_is_dx12_gpu_copy_and_zero_copy_is_rejected():
     cfg = O3DERendererCfg()
-    assert cfg.frame_transport == "cpu_readback"
-    with pytest.raises(ValueError, match="frame_transport other than cpu_readback"):
+    assert cfg.frame_transport == "dx12_gpu_copy"
+    assert cfg.experimental_nvidia_dx12_cuda is True
+    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'"):
         O3DERendererCfg(frame_transport="zero_copy")
 
 

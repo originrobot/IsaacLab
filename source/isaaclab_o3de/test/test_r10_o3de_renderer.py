@@ -914,8 +914,11 @@ def test_cpu_bounce_copy_even_when_spec_device_is_cuda():
     image = outputs["rgb"].torch
     assert image.device.type == "cuda"
     assert int(image[0, 0, 0, 0].item()) == 1
-    # Staging originated on CPU; the renderer contract is cpu_readback, not zero-copy.
-    assert renderer.cfg.frame_transport == "cpu_readback"
+    # Staging originated on CPU (Fake has no shared-export APIs; product falls back).
+    # Config default is dx12_gpu_copy; ledger must still report cpu_readback and not zero-copy.
+    assert renderer.cfg.frame_transport == "dx12_gpu_copy"
+    assert renderer.last_frame_ledger["frame_transport"] == "cpu_readback"
+    assert renderer.last_frame_ledger["zero_copy"] is False
 
 
 def test_observation_path_never_calls_request_frame_capture():

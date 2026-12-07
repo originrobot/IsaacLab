@@ -71,7 +71,8 @@ def test_resolve_task_config_selects_o3de_renderer_for_rgb():
     assert isinstance(camera.renderer_cfg, O3DERendererCfg)
     assert camera.renderer_cfg.renderer_type == "o3de"
     assert camera.renderer_cfg.launcher_type is None
-    assert camera.renderer_cfg.frame_transport == "cpu_readback"
+    assert camera.renderer_cfg.frame_transport == "dx12_gpu_copy"
+    assert camera.renderer_cfg.experimental_nvidia_dx12_cuda is True
     assert camera.data_types == ["rgb"]
     validate(env_cfg)
 

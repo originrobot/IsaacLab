@@ -55,7 +55,8 @@ def test_default_cfg_fields_and_supported_output_types():
     assert cfg.renderer_type == "o3de"
     assert O3DERendererCfg.launcher_type is None
     assert cfg.launcher_type is None
-    assert cfg.frame_transport == "cpu_readback"
+    assert cfg.frame_transport == "dx12_gpu_copy"
+    assert cfg.experimental_nvidia_dx12_cuda is True
     assert cfg.headless is False
     assert cfg.async_rendering is False
     assert cfg.fail_closed is True
@@ -162,7 +163,7 @@ def test_presets_albedo_does_not_silently_become_rgb():
         ({"headless": True}, r"headless=True remains fail-closed"),
         ({"async_rendering": True}, r"async_rendering=True is not supported"),
         ({"fail_closed": False}, r"fail_closed must remain True"),
-        ({"frame_transport": "zero_copy"}, r"frame_transport other than cpu_readback"),
+        ({"frame_transport": "zero_copy"}, r"frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'"),
         ({"readback_timeout_ticks": 0}, r"readback_timeout_ticks must be a positive integer"),
         ({"readback_timeout_ticks": -1}, r"readback_timeout_ticks must be a positive integer"),
         ({"semantic_filter": "class:*"}, r"semantic_filter"),
