@@ -1597,8 +1597,15 @@ class O3DERenderer(BaseRenderer):
         finite = torch.isfinite(vecs)
         if not finite.all():
             if int(finite.sum().item()) == 0:
-                self._fail("motion_vectors all non-finite on device path; fail-closed")
-            vecs = torch.where(finite, vecs, torch.zeros_like(vecs))
+                # First-frame / no valid MotionVector history: CameraMotionVector can be
+                # all-NaN while prev view-projection is unset. Deliver zeros (same as the
+                # partial-NaN sanitize below) so later warmed frames can carry real UV
+                # motion. Persistent all-zero still fails the Host value-domain nonzero gate.
+                # Do NOT confuse this with the old Transient Poll-after-lifetime residue
+                # (finite absmax~388 on bee6ba0f); Execute blit + this sanitize are separate.
+                vecs = torch.zeros_like(vecs)
+            else:
+                vecs = torch.where(finite, vecs, torch.zeros_like(vecs))
         if "motion_vectors" in data.kinds:
             self._write_env_device_staging_slice(data, "motion_vectors", vecs.contiguous())
         copied["_device_motion_vectors"] = True
