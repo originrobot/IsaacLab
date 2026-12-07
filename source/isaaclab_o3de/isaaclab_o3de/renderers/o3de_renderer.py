@@ -1200,14 +1200,58 @@ def _pins_equal(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
     return True
 
 
+# Process-lifetime NVML handle cache. ``nvmlInit`` / device-handle lookup
+# are done once; each live sample only calls ``nvmlDeviceGetMemoryInfo``.
+# nvidia-smi remains a cold fallback when NVML is unavailable — never the
+# hot-path default (appendix A.18 still needs a fresh used-MiB number).
+_NVML_CACHE: dict[str, Any] = {
+    "init_attempted": False,
+    "available": False,
+    "pynvml": None,
+    "handle": None,
+    "error": None,
+}
+
+
+def _ensure_nvml_handle() -> tuple[Any, Any] | None:
+    """Return ``(pynvml_module, device_handle)`` or ``None`` if NVML is unusable."""
+    if _NVML_CACHE["init_attempted"]:
+        if _NVML_CACHE["available"]:
+            return _NVML_CACHE["pynvml"], _NVML_CACHE["handle"]
+        return None
+    _NVML_CACHE["init_attempted"] = True
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        # Touch once so a broken binding fails at init, not mid-render.
+        _ = pynvml.nvmlDeviceGetMemoryInfo(handle)
+        _NVML_CACHE["pynvml"] = pynvml
+        _NVML_CACHE["handle"] = handle
+        _NVML_CACHE["available"] = True
+        _NVML_CACHE["error"] = None
+        return pynvml, handle
+    except Exception as exc:  # noqa: BLE001
+        _NVML_CACHE["available"] = False
+        _NVML_CACHE["pynvml"] = None
+        _NVML_CACHE["handle"] = None
+        _NVML_CACHE["error"] = f"{type(exc).__name__}: {exc}"
+        return None
+
+
 def query_vram_usage_mb(probe: Any | None = None) -> dict[str, Any]:
     """Sample VRAM / resource use for appendix A.18.
 
     When *probe* is provided (tests), it is authoritative. Otherwise this
-    records PyTorch CUDA allocated/reserved peaks and NVML / nvidia-smi GPU
-    usage when those interfaces exist. Missing sources are left as ``None``
+    records PyTorch CUDA allocated/reserved peaks and a live GPU used-MiB
+    reading. Prefer NVML via ``pynvml`` (package ``nvidia-ml-py``) with a
+    process-lifetime cached handle; ``nvidia-smi`` is only a cold fallback
+    when NVML cannot be initialized. Missing sources are left as ``None``
     rather than guessed. ``peak_mb`` is the maximum of the numeric fields
-    that were actually observed.
+    that were actually observed. Results are not TTL-cached across frames:
+    each call issues a fresh NVML (or fallback) read so a hard cap cannot
+    be skipped by a stale sample.
     """
     sample: dict[str, Any] = {
         "torch_allocated_mb": None,
@@ -1248,15 +1292,22 @@ def query_vram_usage_mb(probe: Any | None = None) -> dict[str, Any]:
             sample["torch_reserved_peak_mb"] = float(torch.cuda.max_memory_reserved()) / (1024.0 * 1024.0)
     except Exception:  # noqa: BLE001
         pass
-    try:
-        import pynvml
-
-        pynvml.nvmlInit()
-        handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-        info = pynvml.nvmlDeviceGetMemoryInfo(handle)
-        sample["nvml_used_mb"] = float(info.used) / (1024.0 * 1024.0)
-        sample["nvml_total_mb"] = float(info.total) / (1024.0 * 1024.0)
-    except Exception:  # noqa: BLE001
+    nvml = _ensure_nvml_handle()
+    if nvml is not None:
+        pynvml, handle = nvml
+        try:
+            info = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            sample["nvml_used_mb"] = float(info.used) / (1024.0 * 1024.0)
+            sample["nvml_total_mb"] = float(info.total) / (1024.0 * 1024.0)
+        except Exception as exc:  # noqa: BLE001
+            # Drop the cached handle so the next call re-inits or falls back.
+            _NVML_CACHE["available"] = False
+            _NVML_CACHE["handle"] = None
+            _NVML_CACHE["error"] = f"{type(exc).__name__}: {exc}"
+            nvml = None
+    if sample["nvml_used_mb"] is None:
+        # Cold fallback only: spawning nvidia-smi is tens of milliseconds and
+        # must not remain the default when pynvml / NVML is available.
         try:
             import subprocess
 
@@ -1295,7 +1346,12 @@ def query_vram_usage_mb(probe: Any | None = None) -> dict[str, Any]:
         ]
         sample["used_mb"] = max(current) if current else max(observed)
         sample["peak_mb"] = max(observed)
-        sample["source"] = "pytorch_cuda+nvml_or_nvidia_smi"
+        if sample.get("nvml_used_mb") is not None:
+            sample["source"] = "pytorch_cuda+nvml"
+        elif sample.get("nvidia_smi_used_mb") is not None:
+            sample["source"] = "pytorch_cuda+nvidia_smi_fallback"
+        else:
+            sample["source"] = "pytorch_cuda"
     return sample
 
 
@@ -1836,7 +1892,7 @@ class O3DERenderer(BaseRenderer):
 
         ``probe`` must be a zero-argument callable returning a used-MiB number
         or a dict containing ``used_mb`` / ``peak_mb``. Production leaves this
-        unset and queries PyTorch CUDA plus NVML / nvidia-smi.
+        unset and queries PyTorch CUDA plus NVML (nvidia-smi only as cold fallback).
         """
         self._vram_probe = probe
 
@@ -2679,14 +2735,13 @@ class O3DERenderer(BaseRenderer):
             self._resolve_albedo_hierarchy(view_id)
         if needs_normals_aov(data.kinds):
             self._resolve_normals_hierarchy(view_id)
+        # One live VRAM sample per render()/frame. Re-querying every env used
+        # to pull nvidia-smi twice on the hot path when NVML was missing.
         self._enforce_vram_budget(
             where="render:before_serial_loop", width=data.width, height=data.height
         )
         first_submit = True
         for env_idx in range(instance_count):
-            self._enforce_vram_budget(
-                where=f"render:env_{env_idx}", width=data.width, height=data.height
-            )
             self._apply_stored_env_pose(data, env_idx)
             data.staging_env_idx = int(env_idx)
             pin = dict(data.pending_pin)
@@ -2992,7 +3047,9 @@ class O3DERenderer(BaseRenderer):
 
         max_width = max(int(item.width) for item in typed)
         max_height = max(int(item.height) for item in typed)
-        self._enforce_vram_budget(where="render_batch", width=max_width, height=max_height)
+        # VRAM hard-cap is enforced once inside each render() call below.
+        # A second sample here used to double-query the same frame on the
+        # single-camera observation path (render_batch -> render).
 
         snapshots = {id(item): self._isolation_snapshot(item) for item in typed}
         completed: list[O3DERenderData] = []

@@ -19,6 +19,8 @@ requires-python = ">=3.12"
 # Only interpackage dependencies should go here.
 dependencies = [
     "isaaclab",
+    # Provides ``import pynvml`` for appendix A.18 VRAM sampling on the render hot path.
+    "nvidia-ml-py",
 ]
 
 [tool.uv.sources]
