@@ -662,6 +662,7 @@ def _walk_pass_bindings(node: dict, acc: list[dict], pipeline: dict) -> None:
                 "pass_name": node.get("name"),
                 "pass_path": path,
                 "pass_hierarchy": hierarchy,
+                "pass_enabled": node.get("enabled"),
                 "slot": binding.get("slot"),
                 "format": desc.get("format"),
                 "sample_count": desc.get("sample_count"),
@@ -842,29 +843,38 @@ def unpack_normals_r10g10b10a2(
 def resolve_normals_output_hierarchy(tree_doc: dict) -> list[str]:
     """Return live offscreen hierarchy for 1x resolved camera normals (A.17).
 
-    Prefers ``OpaquePass.MSAAResolveNormalsPass.Output`` (IsaacLab sample-0 resolve of
-    ``Forward.NormalOutput``). Refuses MSAA ``Forward.NormalOutput`` (sample_count!=1).
+    Prefers an *enabled* ``OpaquePass.MSAAResolveNormalsPass.Output`` (sample-0 resolve of
+    ``Forward.NormalOutput``). When samples==1 the resolve pass is disabled
+    (``MSAAResolveFullScreenPass::IsEnabled``); its Output / parent
+    ``ResolvedNormalOutput`` then refer to an unused cleared RT (FallbackConnections are
+    not honored by hierarchy readback) — so read ``Forward.NormalOutput@sample_count=1``
+    directly. Refuses MSAA ``Forward.NormalOutput``.
     """
+    slots = _extract_pass_slots(tree_doc)
     matches = [
         rec
-        for rec in _extract_pass_slots(tree_doc)
+        for rec in slots
         if _is_offscreen_slot(rec)
         and str(rec.get("pass_path") or "").split(".")[-1] == "MSAAResolveNormalsPass"
         and rec.get("slot") == "Output"
+        and rec.get("pass_enabled") is True
+        and rec.get("sample_count") in (1, 1.0)
     ]
     if not matches:
+        # samples=1 (or resolve disabled): read Forward.NormalOutput directly.
         matches = [
             rec
-            for rec in _extract_pass_slots(tree_doc)
+            for rec in slots
             if _is_offscreen_slot(rec)
-            and str(rec.get("pass_path") or "").split(".")[-1] == "OpaquePass"
-            and rec.get("slot") == "ResolvedNormalOutput"
+            and str(rec.get("pass_path") or "").endswith(".OpaquePass.Forward")
+            and rec.get("slot") == "NormalOutput"
+            and rec.get("sample_count") in (1, 1.0)
         ]
     if not matches:
         raise O3DERendererError(
-            "live pass tree has no offscreen MSAAResolveNormalsPass.Output / "
-            "OpaquePass.ResolvedNormalOutput; refusing to declare or read normals "
-            "(Forward.NormalOutput stays MSAA under samples=2 and is A.17-illegal)"
+            "live pass tree has no offscreen 1x normals slot "
+            "(enabled MSAAResolveNormalsPass.Output / "
+            "Forward.NormalOutput@sample_count=1); refusing to declare or read normals"
         )
     primary = sorted(matches, key=lambda rec: str(rec.get("pass_path") or ""))[0]
     hierarchy = list(primary.get("pass_hierarchy") or [])
@@ -874,9 +884,10 @@ def resolve_normals_output_hierarchy(tree_doc: dict) -> list[str]:
             f"normals resolve hierarchy is unusable: {hierarchy!r} leaf={leaf!r}; fail-closed"
         )
     sample_count = primary.get("sample_count")
-    if sample_count not in (None, 1, 1.0):
+    # A.17: missing sample_count is not proof of 1x — fail-closed (was previously allowing None).
+    if sample_count not in (1, 1.0):
         raise O3DERendererError(
-            f"normals sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+            f"normals sample_count must be 1 (A.17), got {sample_count!r}; fail-closed"
         )
     return hierarchy
 
@@ -1497,6 +1508,7 @@ class O3DERenderer(BaseRenderer):
         kwargs: dict[str, Any] = {
             "allow_create_host": bool(self.cfg.allow_create_host),
             "holder": ContextHolderKind.RENDERER,
+            "multisample_samples": int(getattr(self.cfg, "multisample_samples", 1)),
         }
         if self.cfg.engine_path:
             kwargs["engine_path"] = self.cfg.engine_path
@@ -1524,6 +1536,23 @@ class O3DERenderer(BaseRenderer):
         else:
             self._context = O3DENativeContext.acquire(**kwargs)
         self._owns_lease = True
+        # Align application MSAA even when attaching to an already-open Host.
+        samples = int(getattr(self.cfg, "multisample_samples", 1))
+        native = getattr(self._context, "_native", None) or getattr(self._context, "native", None)
+        if native is None:
+            try:
+                from isaaclab_o3de.native import load_native
+                native = load_native()
+            except Exception:
+                native = None
+        if native is not None and hasattr(native, "set_application_multisample_samples"):
+            try:
+                native.set_application_multisample_samples(samples)
+            except Exception as exc:  # noqa: BLE001
+                self._fail(
+                    f"set_application_multisample_samples({samples}) failed: "
+                    f"{type(exc).__name__}: {exc}"
+                )
         if self._prefer_vulkan_gpu_copy() and not self._transport_fallback_to_cpu:
             host_rhi = self._host_rhi_name()
             if host_rhi and host_rhi.lower() != "vulkan":
@@ -1829,19 +1858,19 @@ class O3DERenderer(BaseRenderer):
             packed = packed[..., 0]
         if packed.ndim != 2:
             self._fail(f"normals packed device tensor must be HxW uint32, got {tuple(packed.shape)}")
+        # Atom Encode/DecodeNormalSignedOctahedron (Math.azsli). Must match
+        # decode_normal_signed_octahedron / unpack_normals_r10g10b10a2. The previous
+        # unsigned-octahedron fold (R/G -> [-1,1], ignore B) mapped clear R10=0 to
+        # (0,0,-1) and scrambled real surface normals under dx12_gpu_copy.
         vals = packed.to(dtype=torch.int64)
-        x = ((vals >> 0) & 0x3FF).to(torch.float32)
-        y = ((vals >> 10) & 0x3FF).to(torch.float32)
-        fx = x / 1023.0 * 2.0 - 1.0
-        fy = y / 1023.0 * 2.0 - 1.0
-        abs_sum = fx.abs() + fy.abs()
-        nz = 1.0 - abs_sum
-        neg = nz < 0
-        sx = torch.where(fx >= 0, torch.ones_like(fx), -torch.ones_like(fx))
-        sy = torch.where(fy >= 0, torch.ones_like(fy), -torch.ones_like(fy))
-        nx2 = torch.where(neg, (1.0 - fy.abs()) * sx, fx)
-        ny2 = torch.where(neg, (1.0 - fx.abs()) * sy, fy)
-        normals = torch.stack([nx2, ny2, nz], dim=-1)
+        enc_r = ((vals >> 0) & 0x3FF).to(torch.float32) / 1023.0
+        enc_g = ((vals >> 10) & 0x3FF).to(torch.float32) / 1023.0
+        enc_b = ((vals >> 20) & 0x3FF).to(torch.float32) / 1023.0
+        nx = enc_r - enc_g
+        ny = (enc_r + enc_g) - 1.0
+        nz = enc_b * 2.0 - 1.0
+        nz = nz * (1.0 - nx.abs() - ny.abs())
+        normals = torch.stack([nx, ny, nz], dim=-1)
         normals = torch.nn.functional.normalize(normals, dim=-1)
         if not torch.isfinite(normals).all():
             self._fail("normals contains non-finite values after decode; fail-closed")
@@ -3077,9 +3106,14 @@ class O3DERenderer(BaseRenderer):
                 continue
             self._normals_hierarchy_by_view[int(view_id)] = list(hierarchy)
             leaf = hierarchy[-1] if hierarchy else ""
-            self._normals_slot_by_view[int(view_id)] = (
-                "Output" if leaf == "MSAAResolveNormalsPass" else "ResolvedNormalOutput" if leaf == "OpaquePass" else _NORMALS_SLOT_NAME
-            )
+            if leaf == "MSAAResolveNormalsPass":
+                self._normals_slot_by_view[int(view_id)] = "Output"
+            elif leaf == "OpaquePass":
+                self._normals_slot_by_view[int(view_id)] = "ResolvedNormalOutput"
+            elif leaf == "Forward":
+                self._normals_slot_by_view[int(view_id)] = _NORMALS_SLOT_NAME
+            else:
+                self._normals_slot_by_view[int(view_id)] = _NORMALS_SLOT_NAME
             return list(hierarchy)
         self._fail(
             "could not resolve live MSAAResolveNormalsPass.Output (1x normals) after "

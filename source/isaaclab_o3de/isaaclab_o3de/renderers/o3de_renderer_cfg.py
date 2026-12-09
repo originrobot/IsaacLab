@@ -489,6 +489,16 @@ class O3DERendererCfg(RendererCfg):
     this path is not a tiled render product.
     """
 
+    multisample_samples: Literal[1, 2, 4, 8] = 1
+    """Atom application-level MSAA sample count (window + offscreen).
+
+    Default ``1`` (Cloud 2026-12-09). Allowed ``1/2/4/8``. Applied through
+    ``RPISystem::SetApplicationMultisampleState`` so the NoMSAA/MSAA
+    supervariant and every scene pipeline stay consistent. This is an
+    Atom application-level switch: the window MainRenderPipeline follows
+    the same sample count as the offscreen pipeline.
+    """
+
     def __post_init__(self) -> None:
         super_post = getattr(super(), "__post_init__", None)
         if callable(super_post):
@@ -597,6 +607,11 @@ class O3DERendererCfg(RendererCfg):
     def _validate_phase1_cfg_fields(self) -> None:
         if self.async_rendering:
             raise ValueError("O3DERendererCfg.async_rendering=True is not supported; refusing to start.")
+        if self.multisample_samples not in (1, 2, 4, 8):
+            raise ValueError(
+                "O3DERendererCfg.multisample_samples must be 1, 2, 4, or 8; "
+                f"got {self.multisample_samples!r}"
+            )
         if self.frame_transport not in ("dx12_gpu_copy", "cpu_readback", "vulkan_gpu_copy"):
             raise ValueError(
                 "O3DERendererCfg.frame_transport must be 'dx12_gpu_copy', "

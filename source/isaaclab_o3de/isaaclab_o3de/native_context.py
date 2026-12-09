@@ -205,6 +205,7 @@ class O3DENativeContext:
         allow_create_host: bool = True,
         holder: ContextHolderKind | str | None = None,
         rhi: str | None = None,
+        multisample_samples: int = 1,
     ) -> "O3DENativeContext":
         engine = Path(engine_path or DEFAULT_ENGINE)
         project = Path(project_path or DEFAULT_PROJECT)
@@ -238,6 +239,7 @@ class O3DENativeContext:
                     log_path=log,
                     allow_create_host=allow_create_host,
                     rhi=rhi,
+                    multisample_samples=multisample_samples,
                 )
             except Exception:
                 # If we never opened a host, drop the unpublished-failure instance
@@ -262,6 +264,7 @@ class O3DENativeContext:
         allow_create_host: bool = True,
         holder: ContextHolderKind | str | None = None,
         rhi: str | None = None,
+        multisample_samples: int = 1,
     ) -> NativeContextLease:
         ctx = cls.acquire(
             engine_path=engine_path,
@@ -272,6 +275,7 @@ class O3DENativeContext:
             allow_create_host=allow_create_host,
             holder=holder,
             rhi=rhi,
+            multisample_samples=multisample_samples,
         )
         if ctx._last_lease_id is None:
             raise NativeContextError("acquire_lease() did not register a holder")
@@ -311,6 +315,7 @@ class O3DENativeContext:
         log_path: str,
         allow_create_host: bool,
         rhi: str | None = None,
+        multisample_samples: int = 1,
     ) -> None:
         ensure_curated_deps()
         native = load_native()
@@ -340,6 +345,7 @@ class O3DENativeContext:
                 profile_bin_path=str(profile),
                 project_build_path=project_build_path,
                 log_path=log_path,
+                multisample_samples=int(multisample_samples),
             )
             if rhi:
                 create_kwargs["rhi"] = str(rhi)
