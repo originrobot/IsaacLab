@@ -143,6 +143,7 @@ class O3DENativeContext:
         self._profile_bin_path: Optional[Path] = None
         self._project_build_path = "build/windows"
         self._log_path: Optional[str] = None
+        self._requested_rhi: Optional[str] = None
         self._fail_reason: Optional[str] = None
         self._expected_capture_id: Optional[int] = None
         self._expected_frame_id: Optional[int] = None
@@ -203,6 +204,7 @@ class O3DENativeContext:
         log_path: str | os.PathLike[str] | None = None,
         allow_create_host: bool = True,
         holder: ContextHolderKind | str | None = None,
+        rhi: str | None = None,
     ) -> "O3DENativeContext":
         engine = Path(engine_path or DEFAULT_ENGINE)
         project = Path(project_path or DEFAULT_PROJECT)
@@ -235,6 +237,7 @@ class O3DENativeContext:
                     project_build_path=project_build_path,
                     log_path=log,
                     allow_create_host=allow_create_host,
+                    rhi=rhi,
                 )
             except Exception:
                 # If we never opened a host, drop the unpublished-failure instance
@@ -258,6 +261,7 @@ class O3DENativeContext:
         log_path: str | os.PathLike[str] | None = None,
         allow_create_host: bool = True,
         holder: ContextHolderKind | str | None = None,
+        rhi: str | None = None,
     ) -> NativeContextLease:
         ctx = cls.acquire(
             engine_path=engine_path,
@@ -267,6 +271,7 @@ class O3DENativeContext:
             log_path=log_path,
             allow_create_host=allow_create_host,
             holder=holder,
+            rhi=rhi,
         )
         if ctx._last_lease_id is None:
             raise NativeContextError("acquire_lease() did not register a holder")
@@ -305,6 +310,7 @@ class O3DENativeContext:
         project_build_path: str,
         log_path: str,
         allow_create_host: bool,
+        rhi: str | None = None,
     ) -> None:
         ensure_curated_deps()
         native = load_native()
@@ -315,6 +321,7 @@ class O3DENativeContext:
         self._profile_bin_path = profile
         self._project_build_path = project_build_path
         self._log_path = log_path
+        self._requested_rhi = str(rhi) if rhi else None
         self._session_id += 1
         if already_open:
             self._created_here = False
@@ -327,13 +334,16 @@ class O3DENativeContext:
             raise NativeContextError("Host is not open and allow_create_host=False")
         try:
             self._native_create_count += 1
-            native.create(
+            create_kwargs = dict(
                 engine_path=str(engine),
                 project_path=str(project),
                 profile_bin_path=str(profile),
                 project_build_path=project_build_path,
                 log_path=log_path,
             )
+            if rhi:
+                create_kwargs["rhi"] = str(rhi)
+            native.create(**create_kwargs)
         except Exception as exc:  # noqa: BLE001
             self._fail(f"NativeHost.Create failed: {type(exc).__name__}: {exc}")
         if not native.is_open():

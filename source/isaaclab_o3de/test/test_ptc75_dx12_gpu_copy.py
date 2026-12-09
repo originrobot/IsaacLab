@@ -34,7 +34,7 @@ def test_switch_defaults_and_transport_contract():
     forced = O3DERendererCfg(frame_transport="cpu_readback")
     assert forced.frame_transport == "cpu_readback"
     assert forced.experimental_nvidia_dx12_cuda is False
-    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'"):
+    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy'"):
         O3DERendererCfg(frame_transport="zero_copy")
 
 

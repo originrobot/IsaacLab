@@ -16,6 +16,7 @@ from typing import Any
 
 FRAME_TRANSPORT_CPU_READBACK = "cpu_readback"
 FRAME_TRANSPORT_DX12_GPU_COPY = "dx12_gpu_copy"
+FRAME_TRANSPORT_VULKAN_GPU_COPY = "vulkan_gpu_copy"
 
 GPU_UNMEASURED_REASON = (
     "Native Host does not expose GPU timestamps this round; R17 is Python-only "

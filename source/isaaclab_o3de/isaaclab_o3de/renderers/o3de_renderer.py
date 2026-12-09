@@ -1421,6 +1421,7 @@ class O3DERenderer(BaseRenderer):
         # Product default prefers DX12 GPU copy; sticky CPU fallback after a
         # create/submit/export/import failure. Never claim GPU success with CPU pixels.
         self._transport_fallback_to_cpu: bool = False
+        self._inject_vulkan_rhi_unavailable: bool = False
         self._transport_fallback_reason: str | None = None
         self._shared_export_capture_ids: set[int] = set()
         # Test-only: force shared-import failure so Host/kitless can prove fallback.
@@ -1464,13 +1465,40 @@ class O3DERenderer(BaseRenderer):
             kwargs["project_build_path"] = self.cfg.project_build_path
         if self.cfg.log_path:
             kwargs["log_path"] = self.cfg.log_path
+        if self._prefer_vulkan_gpu_copy():
+            if self._inject_vulkan_rhi_unavailable:
+                # PTC-76 Host self-test / unavailable path: keep DX12 Host and fall back
+                # to CPU so the ledger records transport_fallback honestly without hanging
+                # CapturePass under a live Vulkan RHI.
+                self._mark_transport_fallback(
+                    "injected: Vulkan RHI unavailable; Host remains DX12 with CPU readback"
+                )
+            else:
+                kwargs["rhi"] = "vulkan"
         if hasattr(O3DENativeContext, "acquire_lease"):
             self._lease = O3DENativeContext.acquire_lease(**kwargs)
             self._context = getattr(self._lease, "context", None) or getattr(self._lease, "_context")
         else:
             self._context = O3DENativeContext.acquire(**kwargs)
         self._owns_lease = True
+        if self._prefer_vulkan_gpu_copy() and not self._transport_fallback_to_cpu:
+            host_rhi = self._host_rhi_name()
+            if host_rhi and host_rhi.lower() != "vulkan":
+                self._mark_transport_fallback(
+                    f"frame_transport=vulkan_gpu_copy but the open Host RHI is {host_rhi!r}; "
+                    "falling back to CPU readback (same-process Close()+Create() is forbidden)"
+                )
         return self._context
+
+    def _host_rhi_name(self) -> str:
+        """Return the live Host RHI name, or empty if diagnostics are missing."""
+        try:
+            diag = self._host_call("capture_diagnostics")
+        except Exception:
+            return ""
+        if not isinstance(diag, dict):
+            return ""
+        return str(diag.get("rhi_name") or "")
 
     def _host_has(self, name: str) -> bool:
         ctx = self._ensure_context()
@@ -1495,6 +1523,13 @@ class O3DERenderer(BaseRenderer):
         """True when product cfg asks for DX12 GPU copy (not a force-CPU session)."""
         return str(getattr(self.cfg, "frame_transport", "dx12_gpu_copy")) == "dx12_gpu_copy"
 
+    def _prefer_vulkan_gpu_copy(self) -> bool:
+        """True when cfg explicitly asks for the Vulkan GPU copy (never the product default)."""
+        return str(getattr(self.cfg, "frame_transport", "dx12_gpu_copy")) == "vulkan_gpu_copy"
+
+    def _prefer_gpu_copy(self) -> bool:
+        return self._prefer_dx12_gpu_copy() or self._prefer_vulkan_gpu_copy()
+
     def _experimental_dx12_cuda(self) -> bool:
         """Historical name: prefer DX12 shared-import path (ignores sticky fallback)."""
         return self._prefer_dx12_gpu_copy()
@@ -1502,6 +1537,12 @@ class O3DERenderer(BaseRenderer):
     def _use_dx12_gpu_copy(self) -> bool:
         """True when this submit should still attempt the DX12 GPU path."""
         return self._prefer_dx12_gpu_copy() and not self._transport_fallback_to_cpu
+
+    def _use_vulkan_gpu_copy(self) -> bool:
+        return self._prefer_vulkan_gpu_copy() and not self._transport_fallback_to_cpu
+
+    def _use_gpu_copy(self) -> bool:
+        return self._use_dx12_gpu_copy() or self._use_vulkan_gpu_copy()
 
     def _mark_transport_fallback(self, reason: str) -> None:
         reason = str(reason)
@@ -1577,7 +1618,7 @@ class O3DERenderer(BaseRenderer):
                     pass
             self._release_shared_export(capture_id)
             raise O3DERendererError(
-                "dx12_gpu_copy import failed; caller may fall back to CPU readback: "
+                f"{self.cfg.frame_transport} import failed; caller may fall back to CPU readback: "
                 f"{type(exc).__name__}: {exc}"
             ) from exc
         if imported is not None:
@@ -2730,14 +2771,15 @@ class O3DERenderer(BaseRenderer):
             submissions.append(("segmentation", OFFSCREEN_AOV_SEGMENTATION_ID))
         if not submissions:
             self._fail(f"render() has no deliverable AOV for kinds {data.kinds}")
-        if self._use_dx12_gpu_copy():
+        if self._use_gpu_copy():
             bad = experimental_dx12_cuda_unsupported_kinds(data.kinds)
             if bad:
+                transport = str(self.cfg.frame_transport)
                 # Outside the GPU support surface: fail-closed (do not fake with CPU pixels
                 # under a GPU claim). Force CPU via frame_transport if CPU delivery is wanted.
                 self._fail(
-                    "frame_transport=dx12_gpu_copy but requested kinds "
-                    f"{list(bad)} are outside the DX12-CUDA device support surface; "
+                    f"frame_transport={transport} but requested kinds "
+                    f"{list(bad)} are outside the GPU-copy device support surface; "
                     "fail-closed (set frame_transport='cpu_readback' to force CPU)"
                 )
             if needs_segmentation_aov(data.kinds) and (
@@ -3019,9 +3061,13 @@ class O3DERenderer(BaseRenderer):
             extra["slot_name"] = self._inject_slot_name
         if self._inject_pass_hierarchy is not None:
             extra["pass_hierarchy"] = list(self._inject_pass_hierarchy)
-        if self._use_dx12_gpu_copy() and not force_cpu_readback:
+        if self._use_gpu_copy() and not force_cpu_readback:
             name = "submit_offscreen_shared_export"
-            if not self._host_has(name):
+            # PTC-76: inject BEFORE shared-export/UseCopyAttachment. Doing it after a
+            # successful Vulkan GPU poll poisons the device (QueueSubmit then hangs Close).
+            if self._inject_force_gpu_import_failure:
+                self._mark_transport_fallback("injected shared-import failure")
+            elif not self._host_has(name):
                 self._mark_transport_fallback(
                     "Native Host API 'submit_offscreen_shared_export' is missing"
                 )
@@ -3390,7 +3436,10 @@ class O3DERenderer(BaseRenderer):
         cpu_copy_wall_s = time.perf_counter() - cpu_t0
         self._verify_descriptor(data, copied)
         data.completed_pin = dict(expected)
-        transport = "dx12_gpu_copy" if used_gpu else "cpu_readback"
+        if used_gpu:
+            transport = "vulkan_gpu_copy" if self._prefer_vulkan_gpu_copy() else "dx12_gpu_copy"
+        else:
+            transport = "cpu_readback"
         data.pending_capture_ledgers.append(
             make_capture_ledger(
                 capture_id=int(capture_id),
@@ -4187,7 +4236,7 @@ class O3DERenderer(BaseRenderer):
         if used_gpu and used_cpu:
             self._fail("device staging and CPU staging are both populated at ledger finalize; refusing mixed claim")
         if used_gpu:
-            actual_transport = "dx12_gpu_copy"
+            actual_transport = "vulkan_gpu_copy" if self._prefer_vulkan_gpu_copy() else "dx12_gpu_copy"
         else:
             actual_transport = "cpu_readback"
         ledger = finalize_frame_ledger(
@@ -4207,19 +4256,27 @@ class O3DERenderer(BaseRenderer):
         ledger["experimental_nvidia_dx12_cuda"] = bool(self.cfg.experimental_nvidia_dx12_cuda)
         notes = list(ledger.get("notes") or [])
         if used_gpu:
-            ledger["image_path"] = "dx12_cuda_shared_import"
-            notes.append(
-                "dx12_gpu_copy used DX12 shared-handle CUDA import; "
-                "this is not attachment-resident zero-copy and does not close A.11."
-            )
+            if actual_transport == "vulkan_gpu_copy":
+                ledger["image_path"] = "vulkan_cuda_shared_import"
+                notes.append(
+                    "vulkan_gpu_copy used Vulkan shared-handle CUDA import; "
+                    "this is not attachment-resident zero-copy and does not close A.11."
+                )
+            else:
+                ledger["image_path"] = "dx12_cuda_shared_import"
+                notes.append(
+                    "dx12_gpu_copy used DX12 shared-handle CUDA import; "
+                    "this is not attachment-resident zero-copy and does not close A.11."
+                )
         else:
             # CPU forced or fallback: do not write image_path=false; omit the GPU path key.
             ledger.pop("image_path", None)
-            if self._transport_fallback_to_cpu and self._prefer_dx12_gpu_copy():
+            if self._transport_fallback_to_cpu and self._prefer_gpu_copy():
                 ledger["transport_fallback"] = True
                 ledger["transport_fallback_reason"] = self._transport_fallback_reason
+                preferred = str(self.cfg.frame_transport)
                 notes.append(
-                    "preferred dx12_gpu_copy but fell back to cpu_readback; "
+                    f"preferred {preferred} but fell back to cpu_readback; "
                     f"reason={self._transport_fallback_reason!r}"
                 )
             else:

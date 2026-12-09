@@ -32,7 +32,7 @@ def test_product_default_is_dx12_gpu_copy_with_synced_switch():
 
 
 def test_rejects_zero_copy_transport():
-    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'"):
+    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy'"):
         O3DERendererCfg(frame_transport="zero_copy")
 
 

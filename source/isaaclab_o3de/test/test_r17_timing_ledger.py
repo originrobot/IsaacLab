@@ -85,7 +85,7 @@ def test_default_frame_transport_is_dx12_gpu_copy_and_zero_copy_is_rejected():
     cfg = O3DERendererCfg()
     assert cfg.frame_transport == "dx12_gpu_copy"
     assert cfg.experimental_nvidia_dx12_cuda is True
-    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'"):
+    with pytest.raises(ValueError, match="frame_transport must be 'dx12_gpu_copy'"):
         O3DERendererCfg(frame_transport="zero_copy")
 
 

@@ -441,14 +441,14 @@ class O3DERendererCfg(RendererCfg):
     fail_closed: bool = True
     """Timeouts, format mismatches, and host faults must raise. This cannot be disabled."""
 
-    frame_transport: Literal["dx12_gpu_copy", "cpu_readback"] = "dx12_gpu_copy"
+    frame_transport: Literal["dx12_gpu_copy", "cpu_readback", "vulkan_gpu_copy"] = "dx12_gpu_copy"
     """Product default transport: DirectX 12 GPU copy (blit + shared-handle CUDA import).
 
-    ``dx12_gpu_copy`` prefers the DX12 shared-export path and falls back to CPU
-    readback when that path is unavailable or fails. ``cpu_readback`` forces the
-    CPU path for tests, comparison, and troubleshooting. ``zero_copy`` remains
-    rejected: even the GPU path performs a GPU-side blit and is not
-    attachment-resident zero-copy.
+    ``dx12_gpu_copy`` is the product default and prefers the DX12 shared-export
+    path, falling back to CPU readback when that path is unavailable or fails.
+    ``cpu_readback`` forces the CPU path. ``vulkan_gpu_copy`` is an explicit
+    opt-in Vulkan GPU copy (also a GPU blit + shared-handle import, not zero-copy)
+    and is not the product default. ``zero_copy`` remains rejected.
     """
 
     offscreen_pipeline_template: str = "IsaacLabOffscreenRT"
@@ -597,17 +597,17 @@ class O3DERendererCfg(RendererCfg):
     def _validate_phase1_cfg_fields(self) -> None:
         if self.async_rendering:
             raise ValueError("O3DERendererCfg.async_rendering=True is not supported; refusing to start.")
-        if self.frame_transport not in ("dx12_gpu_copy", "cpu_readback"):
+        if self.frame_transport not in ("dx12_gpu_copy", "cpu_readback", "vulkan_gpu_copy"):
             raise ValueError(
-                "O3DERendererCfg.frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'; "
+                "O3DERendererCfg.frame_transport must be 'dx12_gpu_copy', "
+                "'cpu_readback', or 'vulkan_gpu_copy'; "
                 "zero_copy and other values are not supported."
             )
-        # Keep the historical experimental switch aligned with frame_transport so
-        # product default and force-CPU cannot fight each other.
-        if self.frame_transport == "cpu_readback":
-            self.experimental_nvidia_dx12_cuda = False
-        else:
+        # Keep the historical experimental switch aligned with DX12 GPU transport only.
+        if self.frame_transport == "dx12_gpu_copy":
             self.experimental_nvidia_dx12_cuda = True
+        else:
+            self.experimental_nvidia_dx12_cuda = False
         if self.headless:
             raise ValueError(
                 "O3DERendererCfg.headless=True remains fail-closed in Phase 1. "

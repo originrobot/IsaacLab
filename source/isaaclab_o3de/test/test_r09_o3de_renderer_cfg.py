@@ -163,7 +163,7 @@ def test_presets_albedo_does_not_silently_become_rgb():
         ({"headless": True}, r"headless=True remains fail-closed"),
         ({"async_rendering": True}, r"async_rendering=True is not supported"),
         ({"fail_closed": False}, r"fail_closed must remain True"),
-        ({"frame_transport": "zero_copy"}, r"frame_transport must be 'dx12_gpu_copy' or 'cpu_readback'"),
+        ({"frame_transport": "zero_copy"}, r"frame_transport must be 'dx12_gpu_copy'"),
         ({"readback_timeout_ticks": 0}, r"readback_timeout_ticks must be a positive integer"),
         ({"readback_timeout_ticks": -1}, r"readback_timeout_ticks must be a positive integer"),
         ({"semantic_filter": "class:*"}, r"semantic_filter"),

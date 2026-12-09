@@ -11,9 +11,12 @@ import ctypes
 from dataclasses import dataclass
 from typing import Any
 
+CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32 = 2
 CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE = 5
 CU_EXTERNAL_MEMORY_DEDICATED = 0x1
+CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32 = 2
 CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE = 4
+CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32 = 10
 CUDA_SUCCESS = 0
 
 
@@ -270,8 +273,15 @@ def import_shared_export(info: dict[str, Any]) -> ImportedCudaBuffer:
     if not current.value:
         raise CudaDriverError("no current CUDA context after torch.cuda.init(); refuse to create a second context")
 
+    memory_handle_type = str(info.get("memory_handle_type") or "")
+    api_name = str(info.get("api_name") or "")
+    is_vulkan = memory_handle_type == "opaque_win32" or api_name == "vulkan"
     mem_desc = CUDA_EXTERNAL_MEMORY_HANDLE_DESC()
-    mem_desc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE
+    mem_desc.type = (
+        CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32
+        if is_vulkan
+        else CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE
+    )
     mem_desc.win32_handle = resource_handle
     mem_desc.win32_name = 0
     mem_desc.size = byte_count
@@ -291,7 +301,11 @@ def import_shared_export(info: dict[str, Any]) -> ImportedCudaBuffer:
     )
 
     sem_desc = CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC()
-    sem_desc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE
+    sem_desc.type = (
+        CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_TIMELINE_SEMAPHORE_WIN32
+        if is_vulkan
+        else CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE
+    )
     sem_desc.win32_handle = fence_handle
     sem_desc.win32_name = 0
     sem_desc.flags = 0
