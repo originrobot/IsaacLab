@@ -47,6 +47,27 @@ gym.register(
     },
 )
 
+
+##
+# Mounted pose-follow fixture (phase 1). Does not alter world side-view Cartpole.
+# 位姿跟随夹具：挂在 pole 上；不是手臂或人形产品任务。
+##
+
+gym.register(
+    id="Isaac-Cartpole-MountedPoseFollow-Camera-Direct",
+    entry_point=f"{__name__}.cartpole_direct_camera_env:CartpoleCameraEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": (
+            f"{__name__}.cartpole_mounted_pose_follow_cfg:CartpoleMountedPoseFollowEnvCfg"
+        ),
+        "rl_games_cfg_entry_point": f"{agents.__name__}:rl_games_camera_ppo_cfg.yaml",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:CartpoleCameraDirectPPORunnerCfg",
+        "default_agent": "rsl_rl",
+        "skrl_cfg_entry_point": f"{agents.__name__}:skrl_direct_camera_ppo_cfg.yaml",
+    },
+)
+
 ##
 # Register Gym environments -- manager-based workflow.
 ##
