@@ -35,6 +35,7 @@ from isaaclab_tasks.core.cartpole.cartpole_direct_camera_env_cfg import (
 from isaaclab_tasks.core.cartpole.cartpole_mounted_pose_follow_cfg import (
     MOUNTED_POSE_FOLLOW_FIXTURE_NAME,
     MOUNTED_POSE_FOLLOW_NOTE,
+    MOUNTED_POSE_FOLLOW_DATA_TYPES,
     CartpoleMountedPoseFollowCameraCfg,
     CartpoleMountedPoseFollowEnvCfg,
 )
@@ -113,7 +114,7 @@ def test_fixture_cfg_is_mounted_pose_follow_not_world_sideview():
     assert cam.update_latest_camera_pose is True
     assert cam.prim_path == "{ENV_REGEX_NS}/Robot/pole/Camera"
     assert "pole" in cam.prim_path
-    assert cam.data_types == ["rgb"]
+    assert list(cam.data_types) == list(MOUNTED_POSE_FOLLOW_DATA_TYPES)
     assert isinstance(cam.renderer_cfg, O3DERendererCfg)
     assert cam.offset.convention == "world"
     assert tuple(cam.offset.pos) == (0.0, 0.0, 0.35)
@@ -157,7 +158,7 @@ def test_gym_id_registered_and_points_at_fixture_cfg():
 
     assert TASK in gym.envs.registry
     spec = gym.spec(TASK)
-    assert spec.entry_point.endswith("cartpole_direct_camera_env:CartpoleCameraEnv")
+    assert spec.entry_point.endswith("cartpole_mounted_pose_follow_camera_env:CartpoleMountedPoseFollowCameraEnv")
     assert "cartpole_mounted_pose_follow_cfg:CartpoleMountedPoseFollowEnvCfg" in str(
         spec.kwargs["env_cfg_entry_point"]
     )
@@ -175,7 +176,7 @@ def test_resolve_task_config_yields_mounted_o3de_rgb():
     )
     assert cam.update_latest_camera_pose is True
     assert "pole" in cam.prim_path
-    assert cam.data_types == ["rgb"]
+    assert list(cam.data_types) == list(MOUNTED_POSE_FOLLOW_DATA_TYPES)
     assert isinstance(cam.renderer_cfg, O3DERendererCfg)
     validate(env_cfg)
 
@@ -268,8 +269,8 @@ def _run_real_host(evidence: Path) -> int:
             raise RuntimeError("update_latest_camera_pose must be True on mounted fixture")
         if "pole" not in cam_cfg.prim_path:
             raise RuntimeError(f"prim_path must be under pole link, got {cam_cfg.prim_path!r}")
-        if cam_cfg.data_types != ["rgb"]:
-            raise RuntimeError(f"expected rgb only, got {cam_cfg.data_types}")
+        if list(cam_cfg.data_types) != list(MOUNTED_POSE_FOLLOW_DATA_TYPES):
+            raise RuntimeError(f"expected phase2 data_types {MOUNTED_POSE_FOLLOW_DATA_TYPES}, got {cam_cfg.data_types}")
         validate(env_cfg)
         result["camera_cfg"] = {
             "prim_path": cam_cfg.prim_path,

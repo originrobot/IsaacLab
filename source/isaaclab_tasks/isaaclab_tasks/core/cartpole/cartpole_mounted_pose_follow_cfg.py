@@ -3,13 +3,19 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Cartpole pose-follow camera fixture for mounted-camera phase 1.
+"""Cartpole pose-follow camera fixture for mounted-camera phases 1–2.
 
 This is a **pose-follow fixture**, not an arm or humanoid product task. It mounts
 the official Camera under the moving Cartpole ``pole`` link, turns on
 ``update_latest_camera_pose``, and resolves ``renderer_cfg`` to ``O3DERendererCfg``
-so phase 1 can prove: world pose refresh → ``O3DERenderer.update_camera`` → rgb
-that changes when the parent link moves.
+so Host can prove: world pose refresh → ``O3DERenderer.update_camera`` →
+``read_output`` into ``sensor.data.output[kind].torch``.
+
+Phase 1 delivered ``rgb`` pose-follow. Phase 2 keeps that path and adds the
+already-supported kinds ``depth``, ``semantic_segmentation``,
+``instance_segmentation``, and camera-attached ``normals`` (not a material
+normal map, not mesh vertex normals). Other supported kinds are not auto-opened
+here.
 
 It does **not** replace or alter the existing world side-view Cartpole camera
 (``CartpoleTiledCameraCfg`` / ``Isaac-Cartpole-Camera-Direct``).
@@ -35,6 +41,15 @@ MOUNTED_POSE_FOLLOW_NOTE = (
     "renderer=o3de 出 rgb；不是手臂或人形产品任务。"
 )
 
+# Phase 2 data_types on the mounted fixture (rgb kept for pose-follow + policy obs).
+MOUNTED_POSE_FOLLOW_DATA_TYPES: list[str] = [
+    "rgb",
+    "depth",
+    "semantic_segmentation",
+    "instance_segmentation",
+    "normals",
+]
+
 
 @configclass
 class CartpoleMountedPoseFollowCameraCfg(CameraCfg):
@@ -43,20 +58,25 @@ class CartpoleMountedPoseFollowCameraCfg(CameraCfg):
     prim_path: str = "{ENV_REGEX_NS}/Robot/pole/Camera"
     update_latest_camera_pose: bool = True
     offset: CameraCfg.OffsetCfg = CameraCfg.OffsetCfg(
-        # Mid-to-tip of the pole in the link frame; identity world-convention offset so the
-        # camera's world orientation tracks the pole as cart_to_pole rotates.
+        # Mid-to-tip of the pole. World-convention +X forward; RotY(-90°) aims camera +X
+        # along pole -Z (toward cart/slider). Identity rot only sees unlabeled O3DE
+        # environment → DepthLinear all-miss (+inf) and IdOutput all BACKGROUND 0.
         pos=(0.0, 0.0, 0.35),
-        rot=(0.0, 0.0, 0.0, 1.0),
+        rot=(0.0, -0.7071067811865476, 0.0, 0.7071067811865476),
         convention="world",
     )
-    data_types: list[str] = ["rgb"]
+    data_types: list[str] = MOUNTED_POSE_FOLLOW_DATA_TYPES
     spawn: sim_utils.PinholeCameraCfg = sim_utils.PinholeCameraCfg(
         focal_length=24.0, focus_distance=400.0, horizontal_aperture=20.955, clipping_range=(0.05, 20.0)
     )
     width: int = 96
     height: int = 96
     # Already resolved — this fixture is o3de-only. Product default transport stays on O3DERendererCfg.
-    renderer_cfg: O3DERendererCfg = O3DERendererCfg()
+    renderer_cfg: O3DERendererCfg = O3DERendererCfg(
+        # dx12_gpu_copy syncs experimental=True; device staging refuses GPU colorize.
+        colorize_semantic_segmentation=False,
+        colorize_instance_segmentation=False,
+    )
 
 
 @configclass
@@ -71,7 +91,8 @@ class CartpoleMountedPoseFollowSceneCfg(CartpoleSceneCfg):
 class CartpoleMountedPoseFollowEnvCfg(CartpoleEnvCfg):
     """Direct Cartpole env whose only camera is the pole-mounted pose-follow fixture.
 
-    Reuses :class:`CartpoleCameraEnv` (reads ``sensor.data.output["rgb"].torch``).
+    Policy observations still read ``sensor.data.output["rgb"].torch`` via the
+    mounted multi-output env. Extra kinds are for Host ``read_output`` proofs.
     """
 
     write_image_to_file = False
@@ -80,7 +101,7 @@ class CartpoleMountedPoseFollowEnvCfg(CartpoleEnvCfg):
     state_space = 4
     scene: CartpoleMountedPoseFollowSceneCfg = CartpoleMountedPoseFollowSceneCfg(num_envs=1, env_spacing=20.0)
     # Wider pole angle so motion is visible in the mounted view.
-    initial_pole_angle_range = (-0.35 * math.pi, 0.35 * math.pi)
+    initial_pole_angle_range = (0.9, 1.3)  # keep look-toward-cart FOV on labeled robot meshes under mild swing
 
     def __post_init__(self):
         super().__post_init__()

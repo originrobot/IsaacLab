@@ -55,7 +55,7 @@ gym.register(
 
 gym.register(
     id="Isaac-Cartpole-MountedPoseFollow-Camera-Direct",
-    entry_point=f"{__name__}.cartpole_direct_camera_env:CartpoleCameraEnv",
+    entry_point=f"{__name__}.cartpole_mounted_pose_follow_camera_env:CartpoleMountedPoseFollowCameraEnv",
     disable_env_checker=True,
     kwargs={
         "env_cfg_entry_point": (

@@ -839,6 +839,48 @@ def unpack_normals_r10g10b10a2(
     return normals
 
 
+def resolve_normals_output_hierarchy(tree_doc: dict) -> list[str]:
+    """Return live offscreen hierarchy for 1x resolved camera normals (A.17).
+
+    Prefers ``OpaquePass.MSAAResolveNormalsPass.Output`` (IsaacLab sample-0 resolve of
+    ``Forward.NormalOutput``). Refuses MSAA ``Forward.NormalOutput`` (sample_count!=1).
+    """
+    matches = [
+        rec
+        for rec in _extract_pass_slots(tree_doc)
+        if _is_offscreen_slot(rec)
+        and str(rec.get("pass_path") or "").split(".")[-1] == "MSAAResolveNormalsPass"
+        and rec.get("slot") == "Output"
+    ]
+    if not matches:
+        matches = [
+            rec
+            for rec in _extract_pass_slots(tree_doc)
+            if _is_offscreen_slot(rec)
+            and str(rec.get("pass_path") or "").split(".")[-1] == "OpaquePass"
+            and rec.get("slot") == "ResolvedNormalOutput"
+        ]
+    if not matches:
+        raise O3DERendererError(
+            "live pass tree has no offscreen MSAAResolveNormalsPass.Output / "
+            "OpaquePass.ResolvedNormalOutput; refusing to declare or read normals "
+            "(Forward.NormalOutput stays MSAA under samples=2 and is A.17-illegal)"
+        )
+    primary = sorted(matches, key=lambda rec: str(rec.get("pass_path") or ""))[0]
+    hierarchy = list(primary.get("pass_hierarchy") or [])
+    leaf = str(primary.get("pass_path") or "").split(".")[-1]
+    if not hierarchy or hierarchy[-1] != leaf:
+        raise O3DERendererError(
+            f"normals resolve hierarchy is unusable: {hierarchy!r} leaf={leaf!r}; fail-closed"
+        )
+    sample_count = primary.get("sample_count")
+    if sample_count not in (None, 1, 1.0):
+        raise O3DERendererError(
+            f"normals sample_count must be 1 (A.17), got {sample_count}; fail-closed"
+        )
+    return hierarchy
+
+
 def resolve_forward_gbuffer_hierarchy(tree_doc: dict, *, slot_name: str, kind_label: str) -> list[str]:
     """Return live offscreen ``OpaquePass.Forward`` hierarchy for a G-Buffer slot."""
     matches = [
@@ -1415,6 +1457,7 @@ class O3DERenderer(BaseRenderer):
         self._motion_hierarchy_by_view: dict[int, list[str]] = {}
         self._albedo_hierarchy_by_view: dict[int, list[str]] = {}
         self._normals_hierarchy_by_view: dict[int, list[str]] = {}
+        self._normals_slot_by_view: dict[int, str] = {}
         self._last_host_pose_by_view: dict[int, tuple[tuple[float, ...], tuple[float, ...]]] = {}
         self.timing_ledgers: list[dict[str, Any]] = []
         self.last_frame_ledger: dict[str, Any] | None = None
@@ -2847,7 +2890,7 @@ class O3DERenderer(BaseRenderer):
                         view_id,
                         pin,
                         aov,
-                        slot_name=_NORMALS_SLOT_NAME,
+                        slot_name=self._normals_slot_by_view.get(int(view_id), _NORMALS_SLOT_NAME),
                         pass_hierarchy=list(self._normals_hierarchy_by_view[view_id]),
                     )
                 else:
@@ -3027,17 +3070,19 @@ class O3DERenderer(BaseRenderer):
                 self._host_call("tick")
                 continue
             try:
-                hierarchy = resolve_forward_gbuffer_hierarchy(
-                    tree_doc, slot_name=_NORMALS_SLOT_NAME, kind_label="normals"
-                )
+                hierarchy = resolve_normals_output_hierarchy(tree_doc)
             except O3DERendererError as exc:
                 last_error = str(exc)
                 self._host_call("tick")
                 continue
             self._normals_hierarchy_by_view[int(view_id)] = list(hierarchy)
+            leaf = hierarchy[-1] if hierarchy else ""
+            self._normals_slot_by_view[int(view_id)] = (
+                "Output" if leaf == "MSAAResolveNormalsPass" else "ResolvedNormalOutput" if leaf == "OpaquePass" else _NORMALS_SLOT_NAME
+            )
             return list(hierarchy)
         self._fail(
-            "could not resolve live OpaquePass.Forward.NormalOutput after "
+            "could not resolve live MSAAResolveNormalsPass.Output (1x normals) after "
             f"{timeout} ticks ({last_error}); refusing to invent normals"
         )
         raise AssertionError("unreachable")
@@ -3491,7 +3536,7 @@ class O3DERenderer(BaseRenderer):
             slot_name = _ALBEDO_SLOT_NAME
             pass_hierarchy = list(self._albedo_hierarchy_by_view.get(view_id) or [])
         elif submit_kind == "normals":
-            slot_name = _NORMALS_SLOT_NAME
+            slot_name = self._normals_slot_by_view.get(int(view_id), _NORMALS_SLOT_NAME)
             pass_hierarchy = list(self._normals_hierarchy_by_view.get(view_id) or [])
         new_capture_id = self._submit_aov(
             view_id,
