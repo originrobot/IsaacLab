@@ -104,3 +104,81 @@ def test_pose_writeback_failure_after_recreate_is_fail_closed():
         renderer.close()
     except Exception:
         pass
+
+
+def test_size_recovery_orders_pose_projection_before_warmup_then_submit():
+    """Regression: warmup-before-pose made DX12 immediate-copy return external frame."""
+    renderer, ctx, data = _ready_renderer()
+    view_id = int(data.view_ids[0])
+    events: list[str] = []
+
+    orig_pose = ctx.set_offscreen_camera_pose
+    orig_proj = ctx.set_offscreen_camera_projection
+    orig_tick = ctx.tick
+    orig_submit = ctx.submit
+
+    def pose_wrap(*args, **kwargs):
+        events.append("pose")
+        return orig_pose(*args, **kwargs)
+
+    def proj_wrap(*args, **kwargs):
+        events.append("proj")
+        return orig_proj(*args, **kwargs)
+
+    def tick_wrap():
+        events.append("tick")
+        return orig_tick()
+
+    mismatch_left = {"n": 1}
+
+    def submit_wrap(*args, **kwargs):
+        if mismatch_left["n"] > 0:
+            mismatch_left["n"] -= 1
+            events.append("submit_fail_size")
+            raise RuntimeError(
+                "offscreen color attachment size 512x512 does not match declared 96x96; "
+                "pipeline may not have rebuilt yet"
+            )
+        events.append("submit_ok")
+        return orig_submit(*args, **kwargs)
+
+    ctx.set_offscreen_camera_pose = pose_wrap  # type: ignore[method-assign]
+    ctx.set_offscreen_camera_projection = proj_wrap  # type: ignore[method-assign]
+    ctx.tick = tick_wrap  # type: ignore[method-assign]
+    ctx.submit = submit_wrap  # type: ignore[method-assign]
+    ctx.submit_offscreen_readback = submit_wrap  # type: ignore[method-assign]
+
+    n_pose_before = len(ctx.pose_calls)
+    n_proj_before = len(ctx.proj_calls)
+    # Drive recovery through _submit_aov (cpu submit path on FakeNativeContext).
+    pin = {"frame_id": 1, "scene_generation": 2, "physics_step_count": 3}
+    data.pending_pin = pin
+    data.staging_env_idx = 0
+    capture_id = renderer._submit_aov(
+        view_id,
+        pin,
+        1,
+        declared_width=int(data.width),
+        declared_height=int(data.height),
+    )
+    assert int(capture_id) > 0
+    assert mismatch_left["n"] == 0
+    assert "submit_fail_size" in events and "submit_ok" in events
+    # After recreate: pose then proj, then warmup ticks, then successful submit.
+    fail_i = events.index("submit_fail_size")
+    ok_i = events.index("submit_ok")
+    window = events[fail_i + 1 : ok_i]
+    assert "pose" in window, window
+    assert "proj" in window, window
+    pose_i = window.index("pose")
+    proj_i = window.index("proj")
+    ticks_after_cam = [e for e in window[max(pose_i, proj_i) + 1 :] if e == "tick"]
+    assert len(ticks_after_cam) >= 16, window
+    assert pose_i < window.index("tick") or proj_i < window.index("tick")
+    # No tick between recreate and first camera restore in the recovery window:
+    # first event after size-fail should be pose (or destroy/create side effects only via pose/proj).
+    assert window[0] == "pose", window
+    assert proj_i == pose_i + 1, window
+    assert len(ctx.pose_calls) == n_pose_before + 1
+    assert len(ctx.proj_calls) >= n_proj_before + 1
+    renderer.close()

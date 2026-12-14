@@ -1472,6 +1472,9 @@ class O3DERenderer(BaseRenderer):
         self._normals_hierarchy_by_view: dict[int, list[str]] = {}
         self._normals_slot_by_view: dict[int, str] = {}
         self._last_host_pose_by_view: dict[int, tuple[tuple[float, ...], tuple[float, ...]]] = {}
+        # Views whose host pose changed since the last Output warmup tick.
+        # DX12 shared-export copies Output immediately; render() must tick these first.
+        self._view_pose_dirty_for_submit: set[int] = set()
         self.timing_ledgers: list[dict[str, Any]] = []
         self.last_frame_ledger: dict[str, Any] | None = None
         # Product default prefers DX12 GPU copy; sticky CPU fallback after a
@@ -2070,6 +2073,7 @@ class O3DERenderer(BaseRenderer):
             tuple(float(v) for v in np.ascontiguousarray(quat, dtype=np.float32).reshape(-1)[:4]),
         )
 
+        self._view_pose_dirty_for_submit.add(int(view_id))
     def _host_pose_already_applied(self, view_id: int, pos: np.ndarray, quat: np.ndarray) -> bool:
         previous = self._last_host_pose_by_view.get(int(view_id))
         if previous is None:
@@ -2080,7 +2084,7 @@ class O3DERenderer(BaseRenderer):
             and np.allclose(quat, np.asarray(prev_quat, dtype=np.float32), rtol=0.0, atol=1.0e-7)
         )
 
-    def _apply_stored_env_pose(self, data: O3DERenderData, env_idx: int) -> None:
+    def _apply_stored_env_pose(self, data: O3DERenderData, env_idx: int) -> bool:
         """Set the single offscreen View to the stored world pose of ``env_idx``.
 
         Skip a no-op re-apply of the pose already pushed by ``update_camera()``.
@@ -2092,7 +2096,7 @@ class O3DERenderer(BaseRenderer):
         normalize_quat_xyzw(q_world)
         pos = np.ascontiguousarray(data.env_positions[env_idx], dtype=np.float32)
         if self._host_pose_already_applied(view_id, pos, q_world):
-            return
+            return False
         try:
             pose_info = self._host_call(
                 "set_offscreen_camera_pose",
@@ -2110,6 +2114,7 @@ class O3DERenderer(BaseRenderer):
         if isinstance(pose_info, dict):
             data.last_pose_info[env_idx] = pose_info
         self._remember_host_pose(view_id, pos, q_world)
+        return True
 
     def _write_env_staging_slice(self, data: O3DERenderData, kind: str, image_hwc: np.ndarray) -> None:
         """Write one env's HWC image into ``staging_by_kind[kind][env_idx]``.
@@ -2914,7 +2919,25 @@ class O3DERenderer(BaseRenderer):
         )
         first_submit = True
         for env_idx in range(instance_count):
-            self._apply_stored_env_pose(data, env_idx)
+            pose_applied = self._apply_stored_env_pose(data, env_idx)
+            # DX12 shared-export copies the live Output immediately at submit time.
+            # update_camera() may already have pushed the pose (cache hit here) but the
+            # Output still holds the previous frame — use the dirty set for that case.
+            # Skip when motion AOVs are requested: an extra Tick here would run
+            # View::UpdateSrg and collapse the motion increment for this frame.
+            vid = int(data.view_ids[0])
+            need_pose_warmup = pose_applied or (vid in self._view_pose_dirty_for_submit)
+            if need_pose_warmup and not needs_motion_aov(data.kinds):
+                try:
+                    self._host_call("tick")
+                except O3DERendererError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._fail(
+                        f"NativeHost.Tick failed after camera pose apply before submit: "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                self._view_pose_dirty_for_submit.discard(vid)
             data.staging_env_idx = int(env_idx)
             pin = dict(data.pending_pin)
             for submit_kind, aov in submissions:
@@ -3163,6 +3186,12 @@ class O3DERenderer(BaseRenderer):
         IsaacLabOffscreenRTPass::Recreate historically rebuilt from the template
         PassData (512x512). Until that Host fix is in the loaded pyd, recover by
         recreating the view so CreateOffscreenView runs ResizeOutput again.
+
+        CreateOffscreenView copies the default viewport WorldToView + ViewToClip onto
+        the new Atom View (external editor camera). Do NOT tick/render here: DX12
+        shared-export submit copies the live Output attachment immediately, so any
+        warmup ticks before pose/projection restore would bake the external camera
+        into the frame that recovery returns. Caller restores camera, then warms up.
         """
         ctx = self._ensure_context()
         destroy = getattr(ctx, "destroy_offscreen_view", None)
@@ -3184,13 +3213,74 @@ class O3DERenderer(BaseRenderer):
         # New Atom View has no prior camera pose. Drop the remembered host pose for
         # this view_id so _apply_stored_env_pose cannot treat the cached equality as
         # "already applied" and silently skip set_offscreen_camera_pose.
-        self._last_host_pose_by_view.pop(int(view_id), None)
-        # Give the RTT pass a few ticks to rebuild at the declared size.
+        vid = int(view_id)
+        self._last_host_pose_by_view.pop(vid, None)
+        self._view_pose_dirty_for_submit.discard(vid)
+        # Pipeline identity changed; cached live pass hierarchies are stale.
+        self._hdr_hierarchy_by_view.pop(vid, None)
+        self._motion_hierarchy_by_view.pop(vid, None)
+        self._albedo_hierarchy_by_view.pop(vid, None)
+        self._normals_hierarchy_by_view.pop(vid, None)
+        self._normals_slot_by_view.pop(vid, None)
+
+    def _force_restore_projection_after_recreate(
+        self, data: O3DERenderData, env_idx: int, view_id: int
+    ) -> None:
+        """Re-apply frozen pinhole projection onto a recreated offscreen View.
+
+        `_apply_projection` no-ops once intrinsics are frozen. After destroy+create
+        the new View still holds the default viewport ViewToClip from
+        CreateOffscreenView, so recovery must push projection again explicitly.
+        """
+        fx = fy = cx = cy = None
+        if data.frozen_intrinsics is not None and 0 <= int(env_idx) < len(data.frozen_intrinsics):
+            frozen = data.frozen_intrinsics[int(env_idx)]
+            if frozen is not None:
+                fx, fy, cx, cy = (float(v) for v in frozen)
+        if fx is None and data.last_proj_info is not None and 0 <= int(env_idx) < len(data.last_proj_info):
+            info = data.last_proj_info[int(env_idx)]
+            if isinstance(info, dict) and all(k in info for k in ("fx", "fy", "cx", "cy")):
+                fx, fy, cx, cy = (float(info[k]) for k in ("fx", "fy", "cx", "cy"))
+        if fx is None:
+            self._fail(
+                f"offscreen size recovery lacks frozen/last projection for env {env_idx} "
+                f"view_id={int(view_id)}; refusing default viewport ViewToClip"
+            )
+        near_z, far_z = data.clipping_range
+        try:
+            info = self._host_call(
+                "set_offscreen_camera_projection",
+                int(view_id),
+                float(fx),
+                float(fy),
+                float(cx),
+                float(cy),
+                float(near_z),
+                float(far_z),
+                int(data.width),
+                int(data.height),
+            )
+        except O3DERendererError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._fail(
+                f"set_offscreen_camera_projection failed during size recovery: "
+                f"{type(exc).__name__}: {exc}"
+            )
+        if isinstance(info, dict) and data.last_proj_info is not None and 0 <= int(env_idx) < len(data.last_proj_info):
+            data.last_proj_info[int(env_idx)] = dict(info)
+
+    def _warmup_offscreen_after_camera_restore(self, view_id: int) -> None:
+        """Tick after pose+projection restore so Output is rendered before submit copy."""
+        ctx = self._ensure_context()
         for _ in range(16):
             try:
                 ctx.tick()
             except Exception as exc:  # noqa: BLE001
-                self._fail(f"NativeHost.Tick failed during offscreen size recovery: {type(exc).__name__}: {exc}")
+                self._fail(
+                    f"NativeHost.Tick failed during offscreen size recovery warmup "
+                    f"(view_id={int(view_id)}): {type(exc).__name__}: {exc}"
+                )
 
     def _submit_aov(
         self,
@@ -3277,8 +3367,10 @@ class O3DERenderer(BaseRenderer):
                 height,
             )
             self._recreate_offscreen_view_keep_id(int(view_id), width, height)
-            # Re-apply the stored per-env world pose onto the new Atom View.
-            # Cache was cleared in recreate; skip-on-equal must not suppress writeback.
+            # Re-apply pose + projection onto the new Atom View BEFORE warmup ticks.
+            # DX12 shared-export submit copies the live Output immediately; warming up
+            # with the default viewport camera (CreateOffscreenView copy) then setting
+            # pose would make the retry submit read the pre-writeback external frame.
             owner = None
             for item in self._render_data_objects:
                 if not item.cleaned and int(view_id) in {int(v) for v in item.view_ids}:
@@ -3316,6 +3408,12 @@ class O3DERenderer(BaseRenderer):
                     f"offscreen size recovery did not record host pose for view_id={int(view_id)}; "
                     "refusing to continue with an unrestored default view"
                 )
+            # Projection was only set at first update_camera (then frozen). Recreate
+            # brought back default viewport ViewToClip; force-restore before warmup.
+            # Harmless if update_camera fallback already pushed the same frustum.
+            self._force_restore_projection_after_recreate(owner, env_idx, int(view_id))
+            self._warmup_offscreen_after_camera_restore(int(view_id))
+            self._view_pose_dirty_for_submit.discard(int(view_id))
             try:
                 return _attempt(allow_recover=False)
             except O3DERendererError:
