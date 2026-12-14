@@ -13,7 +13,9 @@ Same G1 (``G1_MINIMAL_CFG``) carries two official Cameras: one under
 
 This is a **multi-mount isolation fixture**, not a product locomotion claim.
 It does not alter world side-view Cartpole, phase-1 pole mount, or phase-2
-multi-kind outputs. ``num_envs`` stays 1 (no PTC-80).
+multi-kind outputs. Default ``num_envs`` remains 1 (phase-3 / PTC-79 regression).
+PTC-80 may open ``num_envs>1`` on this same task; do not force 1 in
+``__post_init__``.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ DUAL_MOUNTED_FIXTURE_NAME = "g1_torso_head_dual_mounted_rgb"
 DUAL_MOUNTED_FIXTURE_NOTE = (
     "多挂载夹具：同一台 G1 上躯干 torso_link 与头部 head_link 各挂一台彩色相机，"
     "update_latest_camera_pose=True，renderer=o3de；用于证明两路帧不串写。"
-    "不是产品速度任务验收，也不打开多环境。"
+    "不是产品速度任务验收。默认 num_envs=1；PTC-80 可在同一任务上开 num_envs>1。"
 )
 
 # Shared product renderer cfg so both cameras equal-share one O3DERenderer / Native Host.
@@ -120,7 +122,8 @@ class G1DualMountedCameraEnvCfg(G1FlatEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         # Flat G1 already sets G1_MINIMAL_CFG + plane terrain. Reinforce fixture bounds.
-        self.scene.num_envs = 1
+        # Default scene.num_envs stays 1 from the field; do not force 1 here so PTC-80
+        # can open num_envs>1 via CLI / resolve_task_config without a second gym id.
         self.scene.robot = replace(G1_MINIMAL_CFG, prim_path="{ENV_REGEX_NS}/Robot")
         self.scene.terrain.terrain_type = "plane"
         self.scene.terrain.terrain_generator = None
