@@ -45,3 +45,18 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:G1RoughDepthStudentRunnerCfg",
     },
 )
+
+##
+# Mounted-camera phase 3: dual torso+head RGB on flat G1 (isolation fixture).
+##
+
+gym.register(
+    id="Isaac-Velocity-Flat-G1-DualMountedCamera",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.g1_dual_mounted_camera_cfg:G1DualMountedCameraEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:G1FlatPPORunnerCfg",
+        "default_agent": "rsl_rl",
+    },
+)

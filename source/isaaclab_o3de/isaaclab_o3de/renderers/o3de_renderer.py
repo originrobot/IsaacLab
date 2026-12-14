@@ -143,6 +143,7 @@ when ``context`` is omitted and a live method needs the host.
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
 import math
 import threading
@@ -1449,6 +1450,7 @@ class O3DERenderer(BaseRenderer):
         self._provisional_frame_id: int | None = None
         self._frame_id_offset: int = 0
         self._last_native_frame_id: int | None = None
+        self._last_native_transform_payload: bytes | None = None
         self._stage: Any = None
         self._prepared_num_envs: int | None = None
         self._scene_binding: Any | None = None
@@ -2529,11 +2531,29 @@ class O3DERenderer(BaseRenderer):
         else:
             ids, positions, quaternions = empty_transform_buffers()
         frame_id = int(frame_id)
-        if self._last_native_frame_id is not None and frame_id <= int(self._last_native_frame_id):
-            self._fail(
-                "frame_id must strictly increase for this context "
-                f"(last={self._last_native_frame_id}, got={frame_id})"
-            )
+        payload = self._transform_payload_fingerprint(ids, positions, quaternions)
+        if self._last_native_frame_id is not None:
+            last = int(self._last_native_frame_id)
+            if frame_id < last:
+                self._fail(
+                    "frame_id must strictly increase for this context "
+                    f"(last={self._last_native_frame_id}, got={frame_id})"
+                )
+            if frame_id == last:
+                # Shared multi-camera path: each Camera may enter render_into_camera
+                # alone after its own prepare_capture. UpdateTransforms is scene-level
+                # and Native Host rejects a non-increasing frameId. When this call is
+                # still the same mapped frame_id AND the same published pose payload
+                # already accepted for that frameId, skip the Host submit (idempotent).
+                # If poses changed under a stuck frame_id, fail-closed — do not forge
+                # a new frameId and do not silently drop a real scene change.
+                if payload == self._last_native_transform_payload:
+                    return
+                self._fail(
+                    "frame_id must strictly increase for this context "
+                    f"(last={self._last_native_frame_id}, got={frame_id}); "
+                    "scene transforms changed under a non-increasing frameId"
+                )
         try:
             self._host_call("update_transforms", frame_id, ids, positions, quaternions)
         except O3DERendererError:
@@ -2541,6 +2561,18 @@ class O3DERenderer(BaseRenderer):
         except Exception as exc:  # noqa: BLE001
             self._fail(f"update_transforms failed: {type(exc).__name__}: {exc}")
         self._last_native_frame_id = frame_id
+        self._last_native_transform_payload = payload
+
+    @staticmethod
+    def _transform_payload_fingerprint(ids, positions, quaternions) -> bytes:
+        """Stable digest of the pose buffers that would be sent to Native Host."""
+        h = hashlib.sha256()
+        for arr in (ids, positions, quaternions):
+            a = np.ascontiguousarray(arr)
+            h.update(str(a.shape).encode("ascii"))
+            h.update(str(a.dtype).encode("ascii"))
+            h.update(a.tobytes())
+        return h.digest()
 
     def _map_session_frame_id(self, raw: int) -> int:
         return int(self._frame_id_offset) + int(raw)
@@ -3121,6 +3153,45 @@ class O3DERenderer(BaseRenderer):
         )
         raise AssertionError("unreachable")
 
+    def _is_offscreen_size_mismatch(self, exc: BaseException) -> bool:
+        msg = str(exc)
+        return ("does not match declared" in msg) and ("pipeline may not have rebuilt yet" in msg)
+
+    def _recreate_offscreen_view_keep_id(self, view_id: int, width: int, height: int) -> None:
+        """Destroy+create the same view_id after a Pass Recreate dropped ResizeOutput.
+
+        IsaacLabOffscreenRTPass::Recreate historically rebuilt from the template
+        PassData (512x512). Until that Host fix is in the loaded pyd, recover by
+        recreating the view so CreateOffscreenView runs ResizeOutput again.
+        """
+        ctx = self._ensure_context()
+        destroy = getattr(ctx, "destroy_offscreen_view", None)
+        if destroy is not None:
+            try:
+                destroy(int(view_id))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("destroy_offscreen_view(%s) before size recovery failed: %s", view_id, exc)
+        template = str(getattr(self.cfg, "offscreen_pipeline_template", "IsaacLabOffscreenRT") or "").strip()
+        if not template:
+            self._fail(
+                "offscreen_pipeline_template is empty during size-mismatch recovery; "
+                "refusing to fall back to MainPipelineRenderToTexture"
+            )
+        try:
+            ctx.create_offscreen_view(int(view_id), int(width), int(height), template)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"create_offscreen_view recovery failed: {type(exc).__name__}: {exc}")
+        # New Atom View has no prior camera pose. Drop the remembered host pose for
+        # this view_id so _apply_stored_env_pose cannot treat the cached equality as
+        # "already applied" and silently skip set_offscreen_camera_pose.
+        self._last_host_pose_by_view.pop(int(view_id), None)
+        # Give the RTT pass a few ticks to rebuild at the declared size.
+        for _ in range(16):
+            try:
+                ctx.tick()
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"NativeHost.Tick failed during offscreen size recovery: {type(exc).__name__}: {exc}")
+
     def _submit_aov(
         self,
         view_id: int,
@@ -3130,6 +3201,9 @@ class O3DERenderer(BaseRenderer):
         slot_name: str | None = None,
         pass_hierarchy: list[str] | None = None,
         force_cpu_readback: bool = False,
+        declared_width: int | None = None,
+        declared_height: int | None = None,
+        restore_pose: tuple[Any, Any, Any] | None = None,
     ) -> int:
         extra: dict[str, Any] = {}
         if slot_name is not None:
@@ -3140,37 +3214,115 @@ class O3DERenderer(BaseRenderer):
             extra["slot_name"] = self._inject_slot_name
         if self._inject_pass_hierarchy is not None:
             extra["pass_hierarchy"] = list(self._inject_pass_hierarchy)
-        if self._use_gpu_copy() and not force_cpu_readback:
-            name = "submit_offscreen_shared_export"
-            # PTC-76: inject BEFORE shared-export/UseCopyAttachment. Doing it after a
-            # successful Vulkan GPU poll poisons the device (QueueSubmit then hangs Close).
-            if self._inject_force_gpu_import_failure:
-                self._mark_transport_fallback("injected shared-import failure")
-            elif not self._host_has(name):
-                self._mark_transport_fallback(
-                    "Native Host API 'submit_offscreen_shared_export' is missing"
-                )
-            else:
+
+        def _attempt(*, allow_recover: bool) -> int:
+            if self._use_gpu_copy() and not force_cpu_readback:
+                name = "submit_offscreen_shared_export"
+                # PTC-76: inject BEFORE shared-export/UseCopyAttachment. Doing it after a
+                # successful Vulkan GPU poll poisons the device (QueueSubmit then hangs Close).
+                if self._inject_force_gpu_import_failure:
+                    self._mark_transport_fallback("injected shared-import failure")
+                elif not self._host_has(name):
+                    self._mark_transport_fallback(
+                        "Native Host API 'submit_offscreen_shared_export' is missing"
+                    )
+                else:
+                    try:
+                        capture_id = int(self._host_call(name, int(view_id), int(aov), pin, **extra))
+                        self._shared_export_capture_ids.add(int(capture_id))
+                        return capture_id
+                    except O3DERendererError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        if allow_recover and self._is_offscreen_size_mismatch(exc):
+                            raise
+                        self._mark_transport_fallback(f"{name} failed: {type(exc).__name__}: {exc}")
+            for name in ("submit", "submit_offscreen_readback"):
+                if not self._host_has(name):
+                    continue
                 try:
-                    capture_id = int(self._host_call(name, int(view_id), int(aov), pin, **extra))
-                    self._shared_export_capture_ids.add(int(capture_id))
-                    return capture_id
-                except O3DERendererError as exc:
-                    # Sticky renderer/host failure stays fatal; path unavailability falls back.
+                    return int(self._host_call(name, int(view_id), int(aov), pin, **extra))
+                except O3DERendererError:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    self._mark_transport_fallback(f"{name} failed: {type(exc).__name__}: {exc}")
-        for name in ("submit", "submit_offscreen_readback"):
-            if not self._host_has(name):
-                continue
+                    if allow_recover and self._is_offscreen_size_mismatch(exc):
+                        raise
+                    self._fail(f"{name} failed: {type(exc).__name__}: {exc}")
+            self._fail("Native Host API 'submit' / 'submit_offscreen_readback' is missing")
+            raise AssertionError("unreachable")
+
+        try:
+            return _attempt(allow_recover=True)
+        except Exception as exc:  # noqa: BLE001
+            if not self._is_offscreen_size_mismatch(exc):
+                if isinstance(exc, O3DERendererError):
+                    raise
+                self._fail(f"submit failed: {type(exc).__name__}: {exc}")
+            width = int(declared_width) if declared_width is not None else 0
+            height = int(declared_height) if declared_height is not None else 0
+            if width <= 0 or height <= 0:
+                # Fall back to any owned render_data matching this view.
+                for item in self._render_data_objects:
+                    if not item.cleaned and int(view_id) in {int(v) for v in item.view_ids}:
+                        width = int(item.width)
+                        height = int(item.height)
+                        break
+            if width <= 0 or height <= 0:
+                self._fail(f"offscreen size mismatch recovery lacks declared size: {exc}")
+            logger.warning(
+                "O3DERenderer recovering offscreen view_id=%s after size mismatch (%s); recreating %sx%s",
+                view_id,
+                exc,
+                width,
+                height,
+            )
+            self._recreate_offscreen_view_keep_id(int(view_id), width, height)
+            # Re-apply the stored per-env world pose onto the new Atom View.
+            # Cache was cleared in recreate; skip-on-equal must not suppress writeback.
+            owner = None
+            for item in self._render_data_objects:
+                if not item.cleaned and int(view_id) in {int(v) for v in item.view_ids}:
+                    owner = item
+                    break
+            if owner is None:
+                self._fail(
+                    f"offscreen size recovery recreated view_id={int(view_id)} but found no "
+                    "owned render_data to restore camera pose; refusing default view"
+                )
+            env_idx = int(getattr(owner, "staging_env_idx", 0) or 0)
             try:
-                return int(self._host_call(name, int(view_id), int(aov), pin, **extra))
+                self._apply_stored_env_pose(owner, env_idx)
             except O3DERendererError:
                 raise
-            except Exception as exc:  # noqa: BLE001
-                self._fail(f"{name} failed: {type(exc).__name__}: {exc}")
-        self._fail("Native Host API 'submit' / 'submit_offscreen_readback' is missing")
-        raise AssertionError("unreachable")
+            except Exception as pose_exc:  # noqa: BLE001
+                if restore_pose is not None:
+                    try:
+                        pos, quat, intr = restore_pose
+                        self.update_camera(owner, pos, quat, intr)
+                    except Exception as pose_exc2:  # noqa: BLE001
+                        self._fail(
+                            f"offscreen size recovery could not restore camera pose: "
+                            f"{type(pose_exc).__name__}: {pose_exc}; "
+                            f"fallback update_camera failed: {type(pose_exc2).__name__}: {pose_exc2}"
+                        )
+                else:
+                    self._fail(
+                        f"offscreen size recovery could not restore camera pose: "
+                        f"{type(pose_exc).__name__}: {pose_exc}"
+                    )
+            # Fail-closed: after recovery the new view must have a remembered pose.
+            if int(view_id) not in self._last_host_pose_by_view:
+                self._fail(
+                    f"offscreen size recovery did not record host pose for view_id={int(view_id)}; "
+                    "refusing to continue with an unrestored default view"
+                )
+            try:
+                return _attempt(allow_recover=False)
+            except O3DERendererError:
+                raise
+            except Exception as exc2:  # noqa: BLE001
+                self._fail(f"submit failed after offscreen size recovery: {type(exc2).__name__}: {exc2}")
+            raise AssertionError("unreachable")
 
     def render_batch(self, render_data: Sequence[Any]) -> None:
         """Submit+wait each camera in order. The batch completes only after every camera finishes.

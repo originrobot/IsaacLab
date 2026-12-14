@@ -552,16 +552,44 @@ def test_manager_reset_path_keeps_native_frame_id_strictly_increasing():
     assert int(cam_data0.info["rgb"]["capture"]["reset_epoch"]) >= 1
 
 
-def test_nonincreasing_frame_id_without_reset_is_fail_closed():
+def test_equal_frame_id_identical_payload_is_idempotent_for_shared_multicam():
+    """Second update_transforms with the same frameId and pose payload is a no-op.
+
+    Shared multi-camera Cameras each call render_into_camera alone after their own
+    prepare_capture. UpdateTransforms is scene-level; repeating the already-accepted
+    frameId with an identical payload must not re-submit to Native Host.
+    """
+    renderer, (data0, data1), _outputs_pair, sim, context, _cams = _make_dual_camera_renderer()
+    _official_step_pair(renderer, data0, data1, sim, frame_value=5)
+    assert int(context.transform_calls[-1]["frame_id"]) == 5
+    before = len(context.transform_calls)
+    renderer.prepare_capture(data0, FakeCameraData(), _frame([5]))
+    renderer.prepare_capture(data1, FakeCameraData(), _frame([5]))
+    renderer.update_transforms()  # identical empty/scene payload → idempotent
+    assert len(context.transform_calls) == before
+    assert int(context.transform_calls[-1]["frame_id"]) == 5
+
+
+def test_equal_frame_id_changed_payload_without_reset_is_fail_closed():
+    """Same mapped frameId with a different pose payload must fail-closed."""
     renderer, (data0, data1), _outputs_pair, sim, context, _cams = _make_dual_camera_renderer()
     _official_step_pair(renderer, data0, data1, sim, frame_value=5)
     assert int(context.transform_calls[-1]["frame_id"]) == 5
     renderer.prepare_capture(data0, FakeCameraData(), _frame([5]))
     renderer.prepare_capture(data1, FakeCameraData(), _frame([5]))
-    with pytest.raises(O3DERendererError, match="frame_id must strictly increase for this context"):
+    # Inject a distinct published pose payload under the stuck frameId.
+    renderer._pending_body_ids = np.asarray([1], dtype=np.int64)
+    renderer._pending_body_positions = np.asarray([[1.0, 2.0, 3.0]], dtype=np.float32)
+    renderer._pending_body_quaternions = np.asarray([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32)
+    with pytest.raises(
+        O3DERendererError,
+        match="frame_id must strictly increase for this context.*scene transforms changed",
+    ):
         renderer.update_transforms()
 
-    # A backward raw id without reset is also illegal. Use a fresh renderer
+
+def test_nonincreasing_frame_id_without_reset_is_fail_closed():
+    # A backward raw id without reset is illegal. Use a fresh renderer
     # because a fail-closed instance stays failed.
     renderer2, (d0, d1), _o, sim2, ctx2, _c = _make_dual_camera_renderer()
     _official_step_pair(renderer2, d0, d1, sim2, frame_value=5)

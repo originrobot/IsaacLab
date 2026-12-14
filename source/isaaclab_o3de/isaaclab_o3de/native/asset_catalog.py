@@ -195,11 +195,35 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
                 if materials:visual["materials"]=materials
                 visuals.append(visual)
                 evidence.append(match|dict(local_rows=[[float(x) for x in row] for row in local]))
-            if not visuals:raise MappingError("published body has no supported visible export; refusing omission: "+path)
-            bound[r.source_path]=(visuals,evidence)
-        visuals,evidence=bound[r.source_path]
+            if not visuals:
+                # NativeSceneBinding allows object paths to be a subset of the
+                # published layout and gathers poses by path, so omitting a body
+                # that the author USD never gave visible geometry cannot shift
+                # object ids relative to publication rows. Keep fail-closed when
+                # this body owns authored visible geometry that simply failed to
+                # produce a mapped/cached product (match would normally raise
+                # first; this guard covers empty-visual edge cases).
+                authored_visible=False
+                for prim in Usd.PrimRange(body,Usd.TraverseInstanceProxies()):
+                    if not visible_geometry(prim):continue
+                    owner=prim
+                    while owner and str(owner.GetPath()) not in sources:owner=owner.GetParent()
+                    if owner and str(owner.GetPath())==r.source_path:
+                        authored_visible=True
+                        break
+                if authored_visible:
+                    raise MappingError("published body has no supported visible export; refusing omission: "+path)
+                bound[r.source_path]=None
+            else:
+                bound[r.source_path]=(visuals,evidence)
+        cached=bound[r.source_path]
+        if cached is None:
+            continue
+        visuals,evidence=cached
         objects.append(dict(path=path,visuals=visuals));proof.append(dict(path=path,source_path=r.source_path,source_root=r.source_root,env_id=r.env_id,visuals=evidence))
-    if {x["path"] for x in objects}!=set(paths):raise MappingError("incomplete provider mapping")
+    object_paths={x["path"] for x in objects}
+    if not object_paths or not object_paths.issubset(set(paths)):
+        raise MappingError("incomplete provider mapping")
     from isaaclab_o3de.renderers.visual_material_writer import build_visual_material_atom_targets
     path_map={}; textured=set()
     for mapping in mapping_by_manifest.values():
