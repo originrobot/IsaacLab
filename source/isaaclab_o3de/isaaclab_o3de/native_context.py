@@ -857,6 +857,40 @@ class O3DENativeContext:
             self._fail(f"create_offscreen_view failed: {type(exc).__name__}: {exc}")
         self._offscreen_views.add(int(view_id))
 
+    def create_offscreen_tiled_view(
+        self,
+        view_id: int,
+        tile_width: int,
+        tile_height: int,
+        tile_count: int,
+        cols: int = 0,
+        rows: int = 0,
+        pipeline_template: str | None = None,
+    ) -> None:
+        """Create one atlas offscreen pipeline with N tile Views (product tiled path)."""
+        self._require_live()
+        try:
+            native = self.native_module()
+            create = getattr(native, "create_offscreen_tiled_view", None)
+            if not callable(create):
+                self._fail("native module lacks create_offscreen_tiled_view")
+            kwargs: dict[str, Any] = {
+                "view_id": int(view_id),
+                "tile_width": int(tile_width),
+                "tile_height": int(tile_height),
+                "tile_count": int(tile_count),
+            }
+            if int(cols) > 0:
+                kwargs["cols"] = int(cols)
+            if int(rows) > 0:
+                kwargs["rows"] = int(rows)
+            if pipeline_template:
+                kwargs["pipeline_template"] = str(pipeline_template)
+            create(**kwargs)
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"create_offscreen_tiled_view failed: {type(exc).__name__}: {exc}")
+        self._offscreen_views.add(int(view_id))
+
     def destroy_offscreen_view(self, view_id: int) -> None:
         # Allowed from READBACK_PENDING (R01 residual: pending callbacks must be
         # abandoned/waited, not UAF). Not allowed from FAILED except via close().

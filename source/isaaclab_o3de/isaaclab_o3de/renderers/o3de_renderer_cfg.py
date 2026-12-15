@@ -481,12 +481,13 @@ class O3DERendererCfg(RendererCfg):
     not claim tiled-product cost equivalence with Isaac RTX.
     """
 
-    multi_env_strategy: Literal["serial_single_view"] = "serial_single_view"
+    multi_env_strategy: Literal["serial_single_view", "tiled"] = "serial_single_view"
     """How multiple Camera instances are rendered.
 
-    R14 delivers one offscreen View that is posed and read back once per
-    environment (serial). ``"tiled"`` and other strategies are rejected;
-    this path is not a tiled render product.
+    Default ``serial_single_view`` keeps one offscreen View posed and read
+    back once per environment. ``tiled`` places N env cameras into one atlas
+    and splits to ``(N, H, W, C)`` in Python. Other values are rejected.
+    Tiled is not claimed equivalent to Isaac RTX tiled rendering.
     """
 
     multisample_samples: Literal[1, 2, 4, 8] = 1
@@ -648,11 +649,10 @@ class O3DERendererCfg(RendererCfg):
             raise ValueError(
                 "O3DERendererCfg.max_vram_mb must be a positive integer (MiB); refusing to start."
             )
-        if self.multi_env_strategy != "serial_single_view":
+        if self.multi_env_strategy not in ("serial_single_view", "tiled"):
             raise ValueError(
-                "O3DERendererCfg.multi_env_strategy must be 'serial_single_view' in R14; "
-                f"got {self.multi_env_strategy!r}. Tiled render product is not delivered "
-                "and is not claimed equivalent to Isaac RTX."
+                "O3DERendererCfg.multi_env_strategy must be 'serial_single_view' or 'tiled'; "
+                f"got {self.multi_env_strategy!r}."
             )
         # R18 delivers semantic/instance colorize flags. Unverified segmentation
         # fields stay fail-closed even after those kinds are declared.

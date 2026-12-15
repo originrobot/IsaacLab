@@ -233,7 +233,40 @@ class FakeNativeContext:
         return self._module
 
     def create_offscreen_view(self, view_id: int, width: int, height: int, pipeline_template: str | None = None) -> None:
-        self.views[int(view_id)] = {"width": int(width), "height": int(height), "pipeline": pipeline_template}
+        self.views[int(view_id)] = {
+            "width": int(width),
+            "height": int(height),
+            "pipeline": pipeline_template,
+            "tiled": False,
+        }
+
+    def create_offscreen_tiled_view(
+        self,
+        view_id: int,
+        tile_width: int,
+        tile_height: int,
+        tile_count: int,
+        cols: int = 0,
+        rows: int = 0,
+        pipeline_template: str | None = None,
+    ) -> None:
+        import math as _math
+
+        n = int(tile_count)
+        c = int(cols) if int(cols) > 0 else int(_math.ceil(_math.sqrt(n)))
+        r = int(rows) if int(rows) > 0 else int(_math.ceil(n / c))
+        self.views[int(view_id)] = {
+            "width": int(c) * int(tile_width),
+            "height": int(r) * int(tile_height),
+            "pipeline": pipeline_template,
+            "tiled": True,
+            "tile_width": int(tile_width),
+            "tile_height": int(tile_height),
+            "tile_count": n,
+            "cols": c,
+            "rows": r,
+            "tile_poses": {},
+        }
 
     def destroy_offscreen_view(self, view_id: int) -> None:
         self.views.pop(int(view_id), None)
@@ -253,6 +286,19 @@ class FakeNativeContext:
             "applied_quat_xyzw": applied.tolist(),
         }
         self.pose_calls.append({"view_id": int(view_id), **info})
+        return info
+
+    def set_offscreen_tile_camera_pose(self, view_id: int, tile_index: int, pos_xyz, quat_xyzw):
+        info = self.set_offscreen_camera_pose(view_id, pos_xyz, quat_xyzw)
+        info = dict(info)
+        info["tile_index"] = int(tile_index)
+        view = self.views.get(int(view_id))
+        if isinstance(view, dict):
+            view.setdefault("tile_poses", {})[int(tile_index)] = {
+                "pos": np.asarray(pos_xyz, dtype=np.float32).reshape(3).copy(),
+                "quat": np.asarray(quat_xyzw, dtype=np.float32).reshape(4).copy(),
+            }
+        self.pose_calls[-1]["tile_index"] = int(tile_index)
         return info
 
     def set_offscreen_camera_projection(
@@ -289,6 +335,17 @@ class FakeNativeContext:
             "top": top,
         }
         self.proj_calls.append({"view_id": int(view_id), **info})
+        return info
+
+    def set_offscreen_tile_camera_projection(
+        self, view_id: int, tile_index: int, fx, fy, cx, cy, near, far, width, height
+    ):
+        info = self.set_offscreen_camera_projection(
+            view_id, fx, fy, cx, cy, near, far, width, height
+        )
+        info = dict(info)
+        info["tile_index"] = int(tile_index)
+        self.proj_calls[-1]["tile_index"] = int(tile_index)
         return info
 
     def update_transforms(self, frame_id, ids, positions, quaternions):
@@ -389,6 +446,21 @@ class FakeNativeContext:
                 rgba[..., 2] = 30
                 rgba[..., 3] = 255
                 rgba[0, 0, :3] = (1, 2, 3)
+                if bool(view.get("tiled")):
+                    tile_w = int(view.get("tile_width") or 0)
+                    tile_h = int(view.get("tile_height") or 0)
+                    cols = int(view.get("cols") or 1)
+                    tile_poses = view.get("tile_poses") or {}
+                    for tile_idx, pose in tile_poses.items():
+                        col = int(tile_idx) % cols
+                        row = int(tile_idx) // cols
+                        x0 = col * tile_w
+                        y0 = row * tile_h
+                        pos = np.asarray(pose["pos"], dtype=np.float32).reshape(3)
+                        rgba[y0 : y0 + tile_h, x0 : x0 + tile_w, 0] = np.uint8(int(pos[0] + 128) % 256)
+                        rgba[y0 : y0 + tile_h, x0 : x0 + tile_w, 1] = np.uint8(int(pos[1] + 64) % 256)
+                        rgba[y0 : y0 + tile_h, x0 : x0 + tile_w, 2] = np.uint8(40 + (int(abs(pos[0])) % 200))
+                        rgba[y0 : y0 + tile_h, x0 : x0 + tile_w, 3] = 255
                 payload = {
                     "capture_id": capture_id,
                     "pin": pin,

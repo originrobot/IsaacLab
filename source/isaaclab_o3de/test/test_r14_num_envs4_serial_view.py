@@ -205,12 +205,18 @@ def test_cfg_defaults_serial_single_view_and_vram_cap():
     [
         ({"max_vram_mb": 0}, r"max_vram_mb must be a positive integer"),
         ({"max_vram_mb": -8}, r"max_vram_mb must be a positive integer"),
-        ({"multi_env_strategy": "tiled"}, r"serial_single_view"),
+        ({"multi_env_strategy": "concurrent"}, r"serial_single_view|tiled"),
     ],
 )
 def test_illegal_vram_or_strategy_is_fail_closed(kwargs, match):
     with pytest.raises(ValueError, match=match):
         O3DERendererCfg(**kwargs)
+
+
+def test_cfg_accepts_tiled_strategy_without_claiming_rtx_equivalence():
+    cfg = O3DERendererCfg(multi_env_strategy="tiled")
+    assert cfg.multi_env_strategy == "tiled"
+    assert O3DERendererCfg().multi_env_strategy == "serial_single_view"
 
 
 def test_serial_single_view_depth_shape_and_pairwise_unequal():

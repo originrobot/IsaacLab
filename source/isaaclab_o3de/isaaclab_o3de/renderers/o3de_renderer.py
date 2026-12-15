@@ -1205,6 +1205,10 @@ class O3DERenderData:
     instance_count: int = 1
     serial_single_view: bool = True
     tiled_render_product: bool = False
+    tiled_cols: int = 0
+    tiled_rows: int = 0
+    atlas_width: int = 0
+    atlas_height: int = 0
     env_positions: Any = None
     env_orientations: Any = None
     staging_env_idx: int = 0
@@ -1762,6 +1766,10 @@ class O3DERenderer(BaseRenderer):
             rgba = torch.cat([rgba, alpha], dim=-1)
         elif int(rgba.shape[-1]) > 4:
             rgba = rgba[..., :4].contiguous()
+        if data.tiled_render_product:
+            self._split_tiled_color_atlas_device(data, rgba)
+            copied["_device_rgba_atlas"] = True
+            return copied
         if "rgba" in data.kinds:
             self._write_env_device_staging_slice(data, "rgba", rgba)
         if "rgb" in data.kinds:
@@ -2407,6 +2415,16 @@ class O3DERenderer(BaseRenderer):
             f"{tick_budget} NativeHost.Tick pumps (generation={generation}, last={last_info})"
         )
 
+    @staticmethod
+    def _tiled_grid(num_envs: int) -> tuple[int, int]:
+        """Official layout: cols = ceil(sqrt(N)), rows = ceil(N / cols)."""
+        n = int(num_envs)
+        if n <= 0:
+            raise ValueError(f"num_envs must be positive, got {n}")
+        cols = int(math.ceil(math.sqrt(n)))
+        rows = int(math.ceil(n / cols))
+        return cols, rows
+
     def create_render_data(self, spec: CameraRenderSpec) -> O3DERenderData:
         self._require_live()
         kinds = self._requested_kinds(spec)
@@ -2420,16 +2438,30 @@ class O3DERenderer(BaseRenderer):
                 f"{instance_count} does not match prepare_stage num_envs="
                 f"{self._prepared_num_envs}"
             )
-        if str(getattr(self.cfg, "multi_env_strategy", "serial_single_view")) != "serial_single_view":
+        strategy = str(getattr(self.cfg, "multi_env_strategy", "serial_single_view"))
+        if strategy not in ("serial_single_view", "tiled"):
             self._fail(
-                "O3DERenderer only delivers serial_single_view for num_envs>1; "
-                "this is not a tiled render product"
+                "O3DERenderer.multi_env_strategy must be 'serial_single_view' or 'tiled'; "
+                f"got {strategy!r}"
             )
-        # Appendix A.18: record / enforce the cap before allocating the view.
-        # Never lower width/height to stay under budget.
-        self._enforce_vram_budget(where="create_render_data", width=width, height=height)
+        use_tiled = strategy == "tiled"
+        if use_tiled:
+            unsupported = [k for k in kinds if k not in ("rgb", "rgba")]
+            if unsupported:
+                self._fail(
+                    "tiled multi_env_strategy phase-1 only delivers rgb/rgba; "
+                    f"got unsupported kinds {unsupported}"
+                )
+            cols, rows = self._tiled_grid(instance_count)
+            atlas_w = int(cols) * int(width)
+            atlas_h = int(rows) * int(height)
+            # Appendix A.18: VRAM hard cap uses atlas size; never lower resolution.
+            self._enforce_vram_budget(where="create_render_data:tiled_atlas", width=atlas_w, height=atlas_h)
+        else:
+            cols = rows = 0
+            atlas_w = atlas_h = 0
+            self._enforce_vram_budget(where="create_render_data", width=width, height=height)
         ctx = self._ensure_context()
-        # R14: one offscreen View, reused serially for every env. Not tiled.
         view_id = self._next_view_id
         self._next_view_id += 1
         try:
@@ -2439,9 +2471,21 @@ class O3DERenderer(BaseRenderer):
                     'offscreen_pipeline_template is empty; refusing to fall back to '
                     'MainPipelineRenderToTexture (transient Output breaks DX12 shared export)'
                 )
-            ctx.create_offscreen_view(view_id, width, height, template)
+            if use_tiled:
+                create_tiled = getattr(ctx, "create_offscreen_tiled_view", None)
+                if not callable(create_tiled):
+                    self._fail(
+                        "Native Context lacks create_offscreen_tiled_view; "
+                        "refusing to fake tiled with serial views"
+                    )
+                create_tiled(view_id, width, height, instance_count, cols, rows, template)
+            else:
+                ctx.create_offscreen_view(view_id, width, height, template)
         except Exception as exc:  # noqa: BLE001
-            self._fail(f"create_offscreen_view failed: {type(exc).__name__}: {exc}")
+            self._fail(
+                f"{'create_offscreen_tiled_view' if use_tiled else 'create_offscreen_view'} failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
         render_data = O3DERenderData(
             spec=spec,
             view_ids=[view_id],
@@ -2453,24 +2497,48 @@ class O3DERenderer(BaseRenderer):
             last_pose_info=[None] * instance_count,
             last_proj_info=[None] * instance_count,
             instance_count=instance_count,
-            serial_single_view=True,
-            tiled_render_product=False,
+            serial_single_view=not use_tiled,
+            tiled_render_product=use_tiled,
+            tiled_cols=int(cols),
+            tiled_rows=int(rows),
+            atlas_width=int(atlas_w),
+            atlas_height=int(atlas_h),
             isolation={
                 "view_id": int(view_id),
                 "width": int(width),
                 "height": int(height),
                 "kinds": tuple(kinds),
+                "multi_env_strategy": strategy,
+                "tiled_cols": int(cols),
+                "tiled_rows": int(rows),
+                "atlas_width": int(atlas_w),
+                "atlas_height": int(atlas_h),
             },
         )
         self._render_data_objects.append(render_data)
-        logger.info(
-            "O3DERenderer created a serial single offscreen view (not a tiled "
-            "render product): view_id=%s instance_count=%s size=%sx%s",
-            view_id,
-            instance_count,
-            width,
-            height,
-        )
+        if use_tiled:
+            logger.info(
+                "O3DERenderer created a tiled atlas offscreen view: view_id=%s "
+                "instance_count=%s tile=%sx%s atlas=%sx%s grid=%sx%s "
+                "(not claimed Isaac RTX tiled equivalent)",
+                view_id,
+                instance_count,
+                width,
+                height,
+                atlas_w,
+                atlas_h,
+                cols,
+                rows,
+            )
+        else:
+            logger.info(
+                "O3DERenderer created a serial single offscreen view (not a tiled "
+                "render product): view_id=%s instance_count=%s size=%sx%s",
+                view_id,
+                instance_count,
+                width,
+                height,
+            )
         return render_data
 
     def set_outputs(self, render_data: Any, output_data: dict[str, ProxyArray]) -> None:
@@ -2624,25 +2692,72 @@ class O3DERenderer(BaseRenderer):
         instance_count = int(data.instance_count or len(data.view_ids) or 1)
         if not (len(pos) == len(quat) == len(k_all) == instance_count):
             self._fail(
-                "update_camera batch size must match instance_count "
-                "(serial single View, not a tiled product): "
+                "update_camera batch size must match instance_count: "
                 f"pos={len(pos)} quat={len(quat)} K={len(k_all)} "
                 f"instance_count={instance_count} views={len(data.view_ids)}"
             )
         if len(data.view_ids) != 1:
             self._fail(
-                "O3DERenderer serial_single_view requires exactly one offscreen "
-                f"view, got view_ids={data.view_ids}; refusing to invent a tiled product"
+                "O3DERenderer requires exactly one offscreen view id "
+                f"(serial or tiled atlas), got view_ids={data.view_ids}"
             )
+        if data.serial_single_view and data.tiled_render_product:
+            self._fail("render_data cannot be both serial_single_view and tiled_render_product")
+        if not data.serial_single_view and not data.tiled_render_product:
+            self._fail("render_data must be serial_single_view or tiled_render_product")
         data.env_positions = np.ascontiguousarray(pos, dtype=np.float32).copy()
         data.env_orientations = np.ascontiguousarray(quat, dtype=np.float32).copy()
         logger.info(
             "O3DERenderer.update_camera convention=world quat_w_world "
             "(+X forward / +Y left / +Z up); applying fixed RotZ(-pi/2) on the "
-            "Native Host via set_offscreen_camera_pose. Input is not treated as OpenGL."
+            "Native Host. Input is not treated as OpenGL. strategy=%s",
+            "tiled" if data.tiled_render_product else "serial_single_view",
         )
         near_z, far_z = data.clipping_range
         view_id = int(data.view_ids[0])
+
+        if data.tiled_render_product:
+            # Phase-1 tiled: all env intrinsics must match; refuse silent reuse of env0.
+            parsed = [parse_intrinsics_matrix(k_all[i]) for i in range(instance_count)]
+            ref = parsed[0]
+            for index, current in enumerate(parsed):
+                if any(abs(a - b) > _INTRINSICS_EPS for a, b in zip(ref, current, strict=True)):
+                    self._fail(
+                        "tiled multi_env_strategy requires identical camera intrinsics "
+                        f"across envs; env0={ref} env{index}={current}"
+                    )
+            for index in range(instance_count):
+                q_world = quat[index]
+                normalize_quat_xyzw(q_world)
+                try:
+                    pose_info = self._host_call(
+                        "set_offscreen_tile_camera_pose",
+                        int(view_id),
+                        int(index),
+                        np.ascontiguousarray(pos[index], dtype=np.float32),
+                        np.ascontiguousarray(q_world, dtype=np.float32),
+                    )
+                except O3DERendererError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    self._fail(f"set_offscreen_tile_camera_pose failed: {type(exc).__name__}: {exc}")
+                if isinstance(pose_info, dict):
+                    data.last_pose_info[index] = pose_info
+                else:
+                    data.last_pose_info[index] = {
+                        "input_convention": "world",
+                        "input_quat_name": "quat_w_world",
+                        "tile_index": int(index),
+                        "input_quat_xyzw": q_world.astype(np.float32).tolist(),
+                        "input_pos_xyz": pos[index].astype(np.float32).tolist(),
+                    }
+                self._remember_host_pose(view_id, pos[index], q_world)
+                fx, fy, cx, cy = parsed[index]
+                self._apply_projection(
+                    data, index, view_id, fx, fy, cx, cy, near_z, far_z, tile_index=int(index)
+                )
+            return
+
         for index in range(instance_count):
             q_world = quat[index]
             normalize_quat_xyzw(q_world)
@@ -2691,6 +2806,8 @@ class O3DERenderer(BaseRenderer):
         cy: float,
         near_z: float,
         far_z: float,
+        *,
+        tile_index: int | None = None,
     ) -> None:
         frozen = data.frozen_intrinsics[index] if data.frozen_intrinsics is not None else None
         current = (fx, fy, cx, cy)
@@ -2704,31 +2821,48 @@ class O3DERenderer(BaseRenderer):
             return
         # A.8: non-square pixels must go through the verified MakeFrustumMatrixRH
         # formula. If the host cannot apply a custom frustum, fail-closed — do
-        # not stretch fy to fx.
+        # not stretch fy to fx. Projection width/height are always the tile /
+        # serial view size, never the atlas size.
         planes = pinhole_frustum_planes(fx, fy, cx, cy, near_z, data.width, data.height)
         square = pixels_are_square(fx, fy)
         try:
-            info = self._host_call(
-                "set_offscreen_camera_projection",
-                int(view_id),
-                float(fx),
-                float(fy),
-                float(cx),
-                float(cy),
-                float(near_z),
-                float(far_z),
-                int(data.width),
-                int(data.height),
-            )
+            if tile_index is not None:
+                info = self._host_call(
+                    "set_offscreen_tile_camera_projection",
+                    int(view_id),
+                    int(tile_index),
+                    float(fx),
+                    float(fy),
+                    float(cx),
+                    float(cy),
+                    float(near_z),
+                    float(far_z),
+                    int(data.width),
+                    int(data.height),
+                )
+            else:
+                info = self._host_call(
+                    "set_offscreen_camera_projection",
+                    int(view_id),
+                    float(fx),
+                    float(fy),
+                    float(cx),
+                    float(cy),
+                    float(near_z),
+                    float(far_z),
+                    int(data.width),
+                    int(data.height),
+                )
         except O3DERendererError:
             raise
         except Exception as exc:  # noqa: BLE001
+            api = "set_offscreen_tile_camera_projection" if tile_index is not None else "set_offscreen_camera_projection"
             if not square:
                 self._fail(
                     "appendix A.8: non-square pixels (fx != fy) are not closed on this "
                     f"host path ({type(exc).__name__}: {exc}); refusing to stretch the image"
                 )
-            self._fail(f"set_offscreen_camera_projection failed: {type(exc).__name__}: {exc}")
+            self._fail(f"{api} failed: {type(exc).__name__}: {exc}")
         if not isinstance(info, dict):
             if not square:
                 self._fail(
@@ -2838,12 +2972,16 @@ class O3DERenderer(BaseRenderer):
             self._fail("single-pending-capture invariant violated: render() already submitted a capture")
         if data.output_data is None:
             self._fail("render() requires set_outputs() to have bound Camera buffers")
-        if len(data.view_ids) != 1 or not data.serial_single_view or data.tiled_render_product:
+        if len(data.view_ids) != 1:
             self._fail(
-                "O3DERenderer.render() only supports serial_single_view "
-                f"(view_ids={data.view_ids}, serial_single_view={data.serial_single_view}, "
-                f"tiled_render_product={data.tiled_render_product}); "
-                "refusing to clone env0 or claim a tiled render product"
+                "O3DERenderer.render() requires exactly one offscreen view id, "
+                f"got view_ids={data.view_ids}"
+            )
+        if data.tiled_render_product == data.serial_single_view:
+            self._fail(
+                "render_data must be exactly one of serial_single_view or tiled_render_product; "
+                f"serial_single_view={data.serial_single_view}, "
+                f"tiled_render_product={data.tiled_render_product}"
             )
         instance_count = int(data.instance_count or 1)
         if instance_count <= 0:
@@ -2859,6 +2997,9 @@ class O3DERenderer(BaseRenderer):
                 f"pos={len(data.env_positions)} quat={len(data.env_orientations)} "
                 f"instance_count={instance_count}"
             )
+        if data.tiled_render_product:
+            self._render_tiled(data)
+            return
         submissions: list[tuple[str, int]] = []
         # Motion vectors are a per-frame increment (current vs previous view-projection).
         # MUST submit+pump motion first: later color/depth/albedo/normals waits call
@@ -2991,6 +3132,172 @@ class O3DERenderer(BaseRenderer):
                 f"serial view did not fill every env slice (missing={missing}); "
                 "refusing to clone env0 into the gaps"
             )
+
+    def _render_tiled(self, data: O3DERenderData) -> None:
+        """One atlas submit/wait per color output, then Python row-major split to (N,H,W,C)."""
+        unsupported = [k for k in data.kinds if k not in ("rgb", "rgba")]
+        if unsupported:
+            self._fail(
+                "tiled render() phase-1 only delivers rgb/rgba; "
+                f"got unsupported kinds {unsupported}"
+            )
+        if not needs_color_aov(data.kinds):
+            self._fail(f"tiled render() has no color AOV for kinds {data.kinds}")
+        if int(data.atlas_width) <= 0 or int(data.atlas_height) <= 0:
+            self._fail("tiled render_data is missing atlas_width/atlas_height")
+        if int(data.tiled_cols) <= 0 or int(data.tiled_rows) <= 0:
+            self._fail("tiled render_data is missing tiled_cols/tiled_rows")
+        if self._use_gpu_copy():
+            bad = experimental_dx12_cuda_unsupported_kinds(data.kinds)
+            if bad:
+                transport = str(self.cfg.frame_transport)
+                self._fail(
+                    f"frame_transport={transport} but requested kinds "
+                    f"{list(bad)} are outside the GPU-copy device support surface; "
+                    "fail-closed (set frame_transport='cpu_readback' to force CPU)"
+                )
+        data.filled_env_slices.clear()
+        data.staging_by_kind.clear()
+        data.device_staging_by_kind.clear()
+        data.pending_capture_ledgers.clear()
+        data.last_frame_ledger = None
+        view_id = int(data.view_ids[0])
+        self._enforce_vram_budget(
+            where="render:tiled_atlas",
+            width=int(data.atlas_width),
+            height=int(data.atlas_height),
+        )
+        # Re-push tile poses immediately before capture. Viewport/camera sync can
+        # overwrite View matrices between update_camera and submit; re-applying
+        # keeps each atlas cell on its env camera for this frame.
+        if data.env_positions is not None and data.env_orientations is not None:
+            pos = np.ascontiguousarray(data.env_positions, dtype=np.float32).reshape(-1, 3)
+            quat = np.ascontiguousarray(data.env_orientations, dtype=np.float32).reshape(-1, 4)
+            if len(pos) == int(data.instance_count) and len(quat) == int(data.instance_count):
+                for index in range(int(data.instance_count)):
+                    q_world = quat[index].copy()
+                    normalize_quat_xyzw(q_world)
+                    try:
+                        self._host_call(
+                            "set_offscreen_tile_camera_pose",
+                            int(view_id),
+                            int(index),
+                            np.ascontiguousarray(pos[index], dtype=np.float32),
+                            np.ascontiguousarray(q_world, dtype=np.float32),
+                        )
+                    except O3DERendererError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001
+                        self._fail(
+                            f"tiled pre-submit set_offscreen_tile_camera_pose failed: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+        # Warm the atlas once so DX12 shared-export does not capture a stale Output.
+        if not needs_motion_aov(data.kinds):
+            try:
+                self._host_call("tick")
+            except O3DERendererError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._fail(
+                    f"NativeHost.Tick failed before tiled submit: {type(exc).__name__}: {exc}"
+                )
+            self._view_pose_dirty_for_submit.discard(view_id)
+        pin = dict(data.pending_pin)
+        data.active_submit = "color"
+        data.staging_env_idx = 0
+        capture_id = self._submit_aov(view_id, pin, OFFSCREEN_AOV_COLOR)
+        pin["capture_id"] = int(capture_id)
+        data.pending_pin = _pin_values(pin)
+        data.pending_capture_id = int(capture_id)
+        self._pump_until_complete(data)
+        # Staging helpers split the atlas into every env slice.
+        expected = set(range(int(data.instance_count)))
+        if data.filled_env_slices != expected:
+            self._fail(
+                "tiled render did not fill every env slice "
+                f"(filled={sorted(data.filled_env_slices)}, expected={list(expected)}); "
+                "refusing to clone env0 into the gaps"
+            )
+        data.active_submit = None
+
+    def _split_tiled_color_atlas_cpu(self, data: O3DERenderData, atlas_hwc: np.ndarray) -> None:
+        """Row-major split of atlas HWC into staging (N,H,W,C)."""
+        atlas = np.ascontiguousarray(atlas_hwc)
+        if atlas.ndim != 3:
+            self._fail(f"tiled atlas must be HWC, got {atlas.shape}")
+        atlas_h, atlas_w, channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, ...]
+            if tile.shape[0] != tile_h or tile.shape[1] != tile_w:
+                self._fail(
+                    f"tiled split env {env_idx} got shape {tile.shape}, "
+                    f"expected ({tile_h},{tile_w},{channels})"
+                )
+            data.staging_env_idx = int(env_idx)
+            if "rgba" in data.kinds:
+                if channels < 4:
+                    rgba = np.empty((tile_h, tile_w, 4), dtype=np.uint8)
+                    rgba[..., :3] = tile[..., :3]
+                    rgba[..., 3] = 255
+                else:
+                    rgba = np.ascontiguousarray(tile[..., :4])
+                self._write_env_staging_slice(data, "rgba", rgba)
+            if "rgb" in data.kinds:
+                self._write_env_staging_slice(data, "rgb", np.ascontiguousarray(tile[..., :3]))
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_color_atlas_device(self, data: O3DERenderData, atlas_tensor: Any) -> None:
+        """Row-major split of device atlas into device_staging (N,H,W,C)."""
+        import torch
+
+        if not torch.is_tensor(atlas_tensor):
+            self._fail("tiled device atlas requires a torch tensor")
+        atlas = atlas_tensor.contiguous()
+        if atlas.ndim != 3:
+            self._fail(f"tiled device atlas must be HWC, got {tuple(atlas.shape)}")
+        atlas_h, atlas_w, channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled device atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, ...].contiguous()
+            data.staging_env_idx = int(env_idx)
+            if "rgba" in data.kinds:
+                if int(tile.shape[-1]) == 3:
+                    alpha = torch.full(
+                        (*tile.shape[:2], 1), 255, dtype=tile.dtype, device=tile.device
+                    )
+                    rgba = torch.cat([tile, alpha], dim=-1)
+                else:
+                    rgba = tile[..., :4].contiguous()
+                self._write_env_device_staging_slice(data, "rgba", rgba)
+            if "rgb" in data.kinds:
+                self._write_env_device_staging_slice(data, "rgb", tile[..., :3].contiguous())
+            data.filled_env_slices.add(int(env_idx))
 
     def _submit_color(self, view_id: int, pin: dict[str, Any]) -> int:
         """Submit the Color AOV. Kept as a named wrapper for R12 fail-injection hooks."""
@@ -4083,8 +4390,12 @@ class O3DERenderer(BaseRenderer):
 
     def _copy_staging_color(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
         raw = copied["data"]
-        width = int(copied.get("width") or data.width)
-        height = int(copied.get("height") or data.height)
+        if data.tiled_render_product:
+            width = int(copied.get("width") or data.atlas_width)
+            height = int(copied.get("height") or data.atlas_height)
+        else:
+            width = int(copied.get("width") or data.width)
+            height = int(copied.get("height") or data.height)
         channels = int(copied.get("channels") or 4)
         expected_bytes = width * height * channels
         if len(raw) < expected_bytes:
@@ -4104,6 +4415,11 @@ class O3DERenderer(BaseRenderer):
         elif rgba.shape[2] > 4:
             rgba = np.ascontiguousarray(rgba[..., :4])
         rgba4 = np.ascontiguousarray(rgba)
+        if data.tiled_render_product:
+            self._split_tiled_color_atlas_cpu(data, rgba4)
+            copied = dict(copied)
+            copied["_cpu_rgba_atlas"] = rgba4
+            return copied
         if "rgba" in data.kinds:
             self._write_env_staging_slice(data, "rgba", rgba4)
         if "rgb" in data.kinds:
@@ -4380,10 +4696,13 @@ class O3DERenderer(BaseRenderer):
     def _verify_descriptor(self, data: O3DERenderData, copied: dict[str, Any]) -> None:
         width = int(copied.get("width") or 0)
         height = int(copied.get("height") or 0)
-        if width and height and (width != data.width or height != data.height):
+        expected_w = int(data.atlas_width) if data.tiled_render_product else int(data.width)
+        expected_h = int(data.atlas_height) if data.tiled_render_product else int(data.height)
+        if width and height and (width != expected_w or height != expected_h):
+            label = "tiled atlas" if data.tiled_render_product else "offscreen view"
             self._fail(
-                f"readback descriptor size {width}x{height} does not match offscreen view "
-                f"{data.width}x{data.height}"
+                f"readback descriptor size {width}x{height} does not match {label} "
+                f"{expected_w}x{expected_h}"
             )
         format_name = str(copied.get("format") or copied.get("format_name") or "")
         aov = int(copied.get("aov") or 0)
