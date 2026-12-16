@@ -489,15 +489,19 @@ class O3DERendererCfg(RendererCfg):
     and splits to ``(N, H, W, C)`` in Python (currently ``rgb`` / ``rgba`` /
     ``depth`` / ``distance_to_image_plane`` / ``distance_to_camera`` /
     ``semantic_segmentation`` / ``instance_segmentation`` / ``rgb_hdr`` /
-    ``motion_vectors`` / ``albedo``; ``depth`` / ``distance_to_image_plane``
-    share one ``DepthLinear`` atlas, ``distance_to_camera`` is the same atlas
-    converted per tile with local pixel coordinates, both segmentation kinds
-    split the ``IdOutput`` atlas by integer pixel copy with no id
-    interpolation, ``rgb_hdr`` splits ``DisplayMapperPass.Input``,
-    ``motion_vectors`` splits ``MotionVectorPass.MotionVectorOutput`` with
-    per-tile previous view-projection and motion-first submit order, and
-    ``albedo`` splits ``OpaquePass.Forward.AlbedoOutput`` to 4ch uint8 by
-    row-major integer slice only). Other values are
+    ``motion_vectors`` / ``albedo`` / ``normals``; ``depth`` /
+    ``distance_to_image_plane`` share one ``DepthLinear`` atlas,
+    ``distance_to_camera`` is the same atlas converted per tile with local
+    pixel coordinates, both segmentation kinds split the ``IdOutput`` atlas
+    by integer pixel copy with no id interpolation, ``rgb_hdr`` splits
+    ``DisplayMapperPass.Input``, ``motion_vectors`` splits
+    ``MotionVectorPass.MotionVectorOutput`` with per-tile previous
+    view-projection and motion-first submit order, ``albedo`` splits
+    ``OpaquePass.Forward.AlbedoOutput`` to 4ch uint8 by row-major integer
+    slice only, and ``normals`` is the camera-attached normals AOV—not a
+    material normal map or mesh vertex normals—decoding the resolved 1x
+    ``R10G10B10A2_UNORM`` signed-octahedron atlas per pixel to 3ch float32
+    and splitting by row-major slice only). Other values are
     rejected. Tiled is not claimed equivalent to Isaac RTX tiled rendering.
     """
 

@@ -211,7 +211,7 @@ _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camer
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 # Tiled atlas path (phase 1 rgb + phase 2 depth / distance_to_image_plane /
 # distance_to_camera / semantic_segmentation / instance_segmentation / rgb_hdr /
-# motion_vectors / albedo). Other delivered kinds stay fail-closed.
+# motion_vectors / albedo / normals). Other kinds stay fail-closed.
 # distance_to_camera is derived per tile from the same DepthLinear atlas using
 # local tile pixel coordinates (not atlas pixel indices). semantic_segmentation
 # and instance_segmentation split the IdOutput atlas by integer pixel copy only
@@ -222,7 +222,10 @@ _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 # each tile View keeps its own previous view-projection (CameraMotionVector
 # must submit before other AOVs that Tick→UpdateSrg). albedo splits
 # OpaquePass.Forward.AlbedoOutput (R8G8B8A8_UNORM) atlas to 4ch uint8 by
-# row-major integer slice only (no interpolation).
+# row-major integer slice only (no interpolation). normals is the camera-attached
+# normals AOV (not material normal map or mesh vertex normals): it decodes the
+# resolved 1x R10G10B10A2_UNORM signed-octahedron atlas per pixel to 3ch float32
+# and splits by row-major slice only (no interpolation).
 _TILED_SUPPORTED_KINDS = frozenset(
     {
         "rgb",
@@ -235,6 +238,7 @@ _TILED_SUPPORTED_KINDS = frozenset(
         "rgb_hdr",
         "motion_vectors",
         "albedo",
+        "normals",
     }
 )
 _HDR_KINDS = frozenset({"rgb_hdr"})
@@ -1927,6 +1931,10 @@ class O3DERenderer(BaseRenderer):
         normals = torch.nn.functional.normalize(normals, dim=-1)
         if not torch.isfinite(normals).all():
             self._fail("normals contains non-finite values after decode; fail-closed")
+        if data.tiled_render_product:
+            self._split_tiled_normals_atlas_device(data, normals.contiguous())
+            copied["_device_normals_atlas"] = True
+            return copied
         if "normals" in data.kinds:
             self._write_env_device_staging_slice(data, "normals", normals.contiguous())
         copied["_device_normals"] = True
@@ -3207,7 +3215,7 @@ class O3DERenderer(BaseRenderer):
                 f"{sorted(_TILED_SUPPORTED_KINDS)}; got unsupported kinds {unsupported}"
             )
         submissions: list[tuple[str, int]] = []
-        # Motion must be first: later color/depth/hdr/albedo waits call Tick → UpdateSrg,
+        # Motion must be first: later color/depth/hdr/albedo/normals waits call Tick → UpdateSrg,
         # which copies current VP onto previous VP and collapses CameraMotionVector.
         if needs_motion_aov(data.kinds):
             submissions.append(("motion", OFFSCREEN_AOV_COLOR))
@@ -3219,6 +3227,8 @@ class O3DERenderer(BaseRenderer):
             submissions.append(("depth", OFFSCREEN_AOV_DEPTH_LINEAR))
         if needs_albedo_aov(data.kinds):
             submissions.append(("albedo", OFFSCREEN_AOV_COLOR))
+        if needs_normals_aov(data.kinds):
+            submissions.append(("normals", OFFSCREEN_AOV_COLOR))
         if needs_segmentation_aov(data.kinds):
             submissions.append(("segmentation", OFFSCREEN_AOV_SEGMENTATION_ID))
         if not submissions:
@@ -3255,6 +3265,8 @@ class O3DERenderer(BaseRenderer):
             self._resolve_motion_hierarchy(view_id)
         if needs_albedo_aov(data.kinds):
             self._resolve_albedo_hierarchy(view_id)
+        if needs_normals_aov(data.kinds):
+            self._resolve_normals_hierarchy(view_id)
         self._enforce_vram_budget(
             where="render:tiled_atlas",
             width=int(data.atlas_width),
@@ -3330,6 +3342,14 @@ class O3DERenderer(BaseRenderer):
                     aov,
                     slot_name=_ALBEDO_SLOT_NAME,
                     pass_hierarchy=list(self._albedo_hierarchy_by_view[view_id]),
+                )
+            elif submit_kind == "normals":
+                capture_id = self._submit_aov(
+                    view_id,
+                    pin,
+                    aov,
+                    slot_name=self._normals_slot_by_view.get(int(view_id), _NORMALS_SLOT_NAME),
+                    pass_hierarchy=list(self._normals_hierarchy_by_view[view_id]),
                 )
             else:
                 capture_id = self._submit_aov(view_id, pin, aov)
@@ -3630,6 +3650,80 @@ class O3DERenderer(BaseRenderer):
             data.staging_env_idx = int(env_idx)
             if "albedo" in data.kinds:
                 self._write_env_device_staging_slice(data, "albedo", tile)
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_normals_atlas_cpu(self, data: O3DERenderData, atlas_hwc: np.ndarray) -> None:
+        """Row-major split of decoded camera normals atlas HWC float32 into staging (N,H,W,3).
+
+        Signed-octahedron decode is strictly per-pixel (no dependence on atlas pixel
+        coordinates); splitting performs a row-major slice only — no resize/interpolation.
+        """
+        atlas = np.ascontiguousarray(atlas_hwc)
+        if atlas.ndim != 3 or int(atlas.shape[-1]) != 3:
+            self._fail(f"tiled normals atlas must be HxWx3, got {atlas.shape}")
+        atlas_h, atlas_w, _channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled normals atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = np.ascontiguousarray(atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :3])
+            if tile.shape[0] != tile_h or tile.shape[1] != tile_w:
+                self._fail(
+                    f"tiled normals split env {env_idx} got shape {tile.shape}, "
+                    f"expected ({tile_h},{tile_w},3)"
+                )
+            data.staging_env_idx = int(env_idx)
+            if "normals" in data.kinds:
+                self._write_env_staging_slice(data, "normals", tile)
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_normals_atlas_device(self, data: O3DERenderData, atlas_tensor: Any) -> None:
+        """Row-major split of decoded device camera normals atlas into device_staging (N,H,W,3).
+
+        Signed-octahedron decode is strictly per-pixel (no dependence on atlas pixel
+        coordinates); splitting performs a row-major slice only — no resize/interpolation.
+        """
+        import torch
+
+        if not torch.is_tensor(atlas_tensor):
+            self._fail("tiled device normals atlas requires a torch tensor")
+        atlas = atlas_tensor.contiguous()
+        if atlas.ndim != 3 or int(atlas.shape[-1]) != 3:
+            self._fail(f"tiled device normals atlas must be HxWx3, got {tuple(atlas.shape)}")
+        atlas_h, atlas_w, _channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled device normals atlas size {atlas_w}x{atlas_h} does not match "
+                f"declared {data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :3].contiguous()
+            if int(tile.shape[0]) != tile_h or int(tile.shape[1]) != tile_w:
+                self._fail(
+                    f"tiled device normals split env {env_idx} got shape {tuple(tile.shape)}, "
+                    f"expected ({tile_h},{tile_w},3)"
+                )
+            data.staging_env_idx = int(env_idx)
+            if "normals" in data.kinds:
+                self._write_env_device_staging_slice(data, "normals", tile)
             data.filled_env_slices.add(int(env_idx))
 
     def _split_tiled_depth_atlas_cpu(
@@ -4892,6 +4986,8 @@ class O3DERenderer(BaseRenderer):
         )
         if data.tiled_render_product and getattr(data, "active_submit", None) == "albedo":
             return self._copy_staging_albedo(data, copied)
+        if data.tiled_render_product and getattr(data, "active_submit", None) == "normals":
+            return self._copy_staging_normals(data, copied)
         if is_hdr:
             return self._copy_staging_hdr(data, copied)
         if is_motion:
@@ -5023,8 +5119,12 @@ class O3DERenderer(BaseRenderer):
 
     def _copy_staging_normals(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
         raw = copied["data"]
-        width = int(copied.get("width") or data.width)
-        height = int(copied.get("height") or data.height)
+        if data.tiled_render_product:
+            width = int(copied.get("width") or data.atlas_width)
+            height = int(copied.get("height") or data.atlas_height)
+        else:
+            width = int(copied.get("width") or data.width)
+            height = int(copied.get("height") or data.height)
         format_name = str(copied.get("format") or copied.get("format_name") or "")
         if not is_normals_r10g10b10a2_unorm(format_name):
             self._fail(
@@ -5046,6 +5146,11 @@ class O3DERenderer(BaseRenderer):
             )
         except O3DERendererError as exc:
             self._fail(str(exc))
+        if data.tiled_render_product:
+            self._split_tiled_normals_atlas_cpu(data, normals)
+            copied = dict(copied)
+            copied["_cpu_normals_atlas"] = normals
+            return copied
         if "normals" in data.kinds:
             self._write_env_staging_slice(data, "normals", normals)
         copied = dict(copied)
@@ -5452,7 +5557,7 @@ class O3DERenderer(BaseRenderer):
                 return
             return self._copy_staging_albedo(data, copied)
         if getattr(data, "active_submit", None) == "normals" or is_normals_r10g10b10a2_unorm(format_name):
-            if "_device_normals" in copied:
+            if "_device_normals" in copied or "_device_normals_atlas" in copied or "_cpu_normals_atlas" in copied:
                 if format_name and not is_normals_r10g10b10a2_unorm(format_name):
                     self._fail(
                         "normals requires R10G10B10A2_UNORM OpaquePass.Forward.NormalOutput, "
