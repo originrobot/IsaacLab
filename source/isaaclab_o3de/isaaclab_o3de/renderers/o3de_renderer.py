@@ -209,8 +209,9 @@ _DEPTH_MISS_EPS = 1.0e-3
 _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
-# Tiled atlas path (phase 1 rgb + phase 2 depth). Other delivered kinds stay fail-closed.
-_TILED_SUPPORTED_KINDS = frozenset({"rgb", "rgba", "depth"})
+# Tiled atlas path (phase 1 rgb + phase 2 depth / distance_to_image_plane).
+# Other delivered kinds stay fail-closed.
+_TILED_SUPPORTED_KINDS = frozenset({"rgb", "rgba", "depth", "distance_to_image_plane"})
 _HDR_KINDS = frozenset({"rgb_hdr"})
 _MOTION_KINDS = frozenset({"motion_vectors"})
 _ALBEDO_KINDS = frozenset({"albedo"})
@@ -3350,9 +3351,10 @@ class O3DERenderer(BaseRenderer):
                     f"expected ({tile_h},{tile_w},1)"
                 )
             data.staging_env_idx = int(env_idx)
-            if "depth" in data.kinds:
-                self._write_env_staging_slice(data, "depth", tile)
-            # distance_to_image_plane is not in _TILED_SUPPORTED_KINDS this round.
+            # Same DepthLinear atlas feeds both image-plane aliases (serial parity).
+            for kind in data.kinds:
+                if kind in _IMAGE_PLANE_KINDS:
+                    self._write_env_staging_slice(data, kind, tile)
             data.filled_env_slices.add(int(env_idx))
 
     def _split_tiled_depth_atlas_device(self, data: O3DERenderData, atlas_tensor: Any) -> None:
@@ -3383,8 +3385,10 @@ class O3DERenderer(BaseRenderer):
             x0 = col * tile_w
             tile = atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :].contiguous()
             data.staging_env_idx = int(env_idx)
-            if "depth" in data.kinds:
-                self._write_env_device_staging_slice(data, "depth", tile)
+            # Same DepthLinear atlas feeds both image-plane aliases (serial parity).
+            for kind in data.kinds:
+                if kind in _IMAGE_PLANE_KINDS:
+                    self._write_env_device_staging_slice(data, kind, tile)
             data.filled_env_slices.add(int(env_idx))
 
     def _submit_color(self, view_id: int, pin: dict[str, Any]) -> int:

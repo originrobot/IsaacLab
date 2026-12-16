@@ -487,8 +487,9 @@ class O3DERendererCfg(RendererCfg):
     Default ``serial_single_view`` keeps one offscreen View posed and read
     back once per environment. ``tiled`` places N env cameras into one atlas
     and splits to ``(N, H, W, C)`` in Python (currently ``rgb`` / ``rgba`` /
-    ``depth``). Other values are rejected. Tiled is not claimed equivalent
-    to Isaac RTX tiled rendering.
+    ``depth`` / ``distance_to_image_plane``; the last two share one
+    ``DepthLinear`` atlas). Other values are rejected. Tiled is not claimed
+    equivalent to Isaac RTX tiled rendering.
     """
 
     multisample_samples: Literal[1, 2, 4, 8] = 1
