@@ -210,11 +210,11 @@ _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 # Tiled atlas path (phase 1 rgb + phase 2 depth / distance_to_image_plane /
-# distance_to_camera / semantic_segmentation). Other delivered kinds stay
-# fail-closed. distance_to_camera is derived per tile from the same DepthLinear
-# atlas using local tile pixel coordinates (not atlas pixel indices).
-# semantic_segmentation splits the IdOutput atlas by integer pixel copy only
-# (no interpolation of class ids). instance_segmentation remains fail-closed.
+# distance_to_camera / semantic_segmentation / instance_segmentation). Other
+# delivered kinds stay fail-closed. distance_to_camera is derived per tile from
+# the same DepthLinear atlas using local tile pixel coordinates (not atlas pixel
+# indices). semantic_segmentation and instance_segmentation split the IdOutput
+# atlas by integer pixel copy only (no interpolation of class / instance ids).
 _TILED_SUPPORTED_KINDS = frozenset(
     {
         "rgb",
@@ -223,6 +223,7 @@ _TILED_SUPPORTED_KINDS = frozenset(
         "distance_to_image_plane",
         "distance_to_camera",
         "semantic_segmentation",
+        "instance_segmentation",
     }
 )
 _HDR_KINDS = frozenset({"rgb_hdr"})

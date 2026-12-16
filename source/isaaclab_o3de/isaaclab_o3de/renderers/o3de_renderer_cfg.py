@@ -488,12 +488,12 @@ class O3DERendererCfg(RendererCfg):
     back once per environment. ``tiled`` places N env cameras into one atlas
     and splits to ``(N, H, W, C)`` in Python (currently ``rgb`` / ``rgba`` /
     ``depth`` / ``distance_to_image_plane`` / ``distance_to_camera`` /
-    ``semantic_segmentation``; ``depth`` / ``distance_to_image_plane`` share
-    one ``DepthLinear`` atlas, ``distance_to_camera`` is the same atlas
-    converted per tile with local pixel coordinates, and
-    ``semantic_segmentation`` splits the ``IdOutput`` atlas by integer pixel
-    copy with no id interpolation). Other values are rejected. Tiled is not
-    claimed equivalent to Isaac RTX tiled rendering.
+    ``semantic_segmentation`` / ``instance_segmentation``; ``depth`` /
+    ``distance_to_image_plane`` share one ``DepthLinear`` atlas,
+    ``distance_to_camera`` is the same atlas converted per tile with local
+    pixel coordinates, and both segmentation kinds split the ``IdOutput``
+    atlas by integer pixel copy with no id interpolation). Other values are
+    rejected. Tiled is not claimed equivalent to Isaac RTX tiled rendering.
     """
 
     multisample_samples: Literal[1, 2, 4, 8] = 1
