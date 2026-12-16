@@ -424,6 +424,27 @@ class FakeNativeContext:
                 x0, x1 = max(0, width // 3), min(width, (2 * width) // 3)
                 if y1 > y0 and x1 > x0:
                     depth[y0:y1, x0:x1] = np.float32(4.9)
+                if bool(view.get("tiled")):
+                    tile_w = int(view.get("tile_width") or 0)
+                    tile_h = int(view.get("tile_height") or 0)
+                    cols = int(view.get("cols") or 1)
+                    tile_poses = view.get("tile_poses") or {}
+                    for tile_idx, pose in tile_poses.items():
+                        col = int(tile_idx) % cols
+                        row = int(tile_idx) // cols
+                        x0t = col * tile_w
+                        y0t = row * tile_h
+                        pos = np.asarray(pose["pos"], dtype=np.float32).reshape(3)
+                        # Encode camera height into a finite hit band so tiled
+                        # depth ownership tests can distinguish env cameras.
+                        z_hit = np.float32(3.0 + 0.25 * float(pos[2]))
+                        depth[y0t : y0t + tile_h, x0t : x0t + tile_w] = far
+                        yy0 = y0t + max(0, tile_h // 3)
+                        yy1 = y0t + min(tile_h, (2 * tile_h) // 3)
+                        xx0 = x0t + max(0, tile_w // 3)
+                        xx1 = x0t + min(tile_w, (2 * tile_w) // 3)
+                        if yy1 > yy0 and xx1 > xx0:
+                            depth[yy0:yy1, xx0:xx1] = z_hit
                 payload = {
                     "capture_id": capture_id,
                     "pin": pin,

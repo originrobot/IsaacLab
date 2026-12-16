@@ -209,6 +209,8 @@ _DEPTH_MISS_EPS = 1.0e-3
 _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
+# Tiled atlas path (phase 1 rgb + phase 2 depth). Other delivered kinds stay fail-closed.
+_TILED_SUPPORTED_KINDS = frozenset({"rgb", "rgba", "depth"})
 _HDR_KINDS = frozenset({"rgb_hdr"})
 _MOTION_KINDS = frozenset({"motion_vectors"})
 _ALBEDO_KINDS = frozenset({"albedo"})
@@ -1930,6 +1932,16 @@ class O3DERenderer(BaseRenderer):
         else:
             converted = torch.where(miss, torch.full_like(linear, float(far_z)), linear)
         height, width = int(converted.shape[0]), int(converted.shape[1])
+        if data.tiled_render_product:
+            if "distance_to_camera" in data.kinds:
+                self._fail(
+                    "tiled multi_env_strategy does not deliver distance_to_camera yet; "
+                    "fail-closed"
+                )
+            plane = converted.reshape(height, width, 1).contiguous()
+            self._split_tiled_depth_atlas_device(data, plane)
+            copied["_device_depth_atlas"] = True
+            return copied
         plane = converted.reshape(height, width, 1).contiguous()
         for kind in data.kinds:
             if kind in _IMAGE_PLANE_KINDS:
@@ -2446,11 +2458,11 @@ class O3DERenderer(BaseRenderer):
             )
         use_tiled = strategy == "tiled"
         if use_tiled:
-            unsupported = [k for k in kinds if k not in ("rgb", "rgba")]
+            unsupported = [k for k in kinds if k not in _TILED_SUPPORTED_KINDS]
             if unsupported:
                 self._fail(
-                    "tiled multi_env_strategy phase-1 only delivers rgb/rgba; "
-                    f"got unsupported kinds {unsupported}"
+                    "tiled multi_env_strategy currently delivers only "
+                    f"{sorted(_TILED_SUPPORTED_KINDS)}; got unsupported kinds {unsupported}"
                 )
             cols, rows = self._tiled_grid(instance_count)
             atlas_w = int(cols) * int(width)
@@ -3134,15 +3146,20 @@ class O3DERenderer(BaseRenderer):
             )
 
     def _render_tiled(self, data: O3DERenderData) -> None:
-        """One atlas submit/wait per color output, then Python row-major split to (N,H,W,C)."""
-        unsupported = [k for k in data.kinds if k not in ("rgb", "rgba")]
+        """One atlas submit/wait per supported output, then Python row-major split to (N,H,W,C)."""
+        unsupported = [k for k in data.kinds if k not in _TILED_SUPPORTED_KINDS]
         if unsupported:
             self._fail(
-                "tiled render() phase-1 only delivers rgb/rgba; "
-                f"got unsupported kinds {unsupported}"
+                "tiled render() currently delivers only "
+                f"{sorted(_TILED_SUPPORTED_KINDS)}; got unsupported kinds {unsupported}"
             )
-        if not needs_color_aov(data.kinds):
-            self._fail(f"tiled render() has no color AOV for kinds {data.kinds}")
+        submissions: list[tuple[str, int]] = []
+        if needs_color_aov(data.kinds):
+            submissions.append(("color", OFFSCREEN_AOV_COLOR))
+        if needs_depth_aov(data.kinds):
+            submissions.append(("depth", OFFSCREEN_AOV_DEPTH_LINEAR))
+        if not submissions:
+            self._fail(f"tiled render() has no deliverable AOV for kinds {data.kinds}")
         if int(data.atlas_width) <= 0 or int(data.atlas_height) <= 0:
             self._fail("tiled render_data is missing atlas_width/atlas_height")
         if int(data.tiled_cols) <= 0 or int(data.tiled_rows) <= 0:
@@ -3204,14 +3221,19 @@ class O3DERenderer(BaseRenderer):
                 )
             self._view_pose_dirty_for_submit.discard(view_id)
         pin = dict(data.pending_pin)
-        data.active_submit = "color"
-        data.staging_env_idx = 0
-        capture_id = self._submit_aov(view_id, pin, OFFSCREEN_AOV_COLOR)
-        pin["capture_id"] = int(capture_id)
-        data.pending_pin = _pin_values(pin)
-        data.pending_capture_id = int(capture_id)
-        self._pump_until_complete(data)
-        # Staging helpers split the atlas into every env slice.
+        first_submit = True
+        for submit_kind, aov in submissions:
+            data.active_submit = submit_kind
+            data.staging_env_idx = 0
+            if not first_submit:
+                data.pending_capture_id = None
+            first_submit = False
+            capture_id = self._submit_aov(view_id, pin, aov)
+            pin["capture_id"] = int(capture_id)
+            data.pending_pin = _pin_values(pin)
+            data.pending_capture_id = int(capture_id)
+            self._pump_until_complete(data)
+        # Staging helpers split each atlas into every env slice.
         expected = set(range(int(data.instance_count)))
         if data.filled_env_slices != expected:
             self._fail(
@@ -3297,6 +3319,72 @@ class O3DERenderer(BaseRenderer):
                 self._write_env_device_staging_slice(data, "rgba", rgba)
             if "rgb" in data.kinds:
                 self._write_env_device_staging_slice(data, "rgb", tile[..., :3].contiguous())
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_depth_atlas_cpu(self, data: O3DERenderData, atlas_hwc: np.ndarray) -> None:
+        """Row-major split of depth atlas HWC into staging (N,H,W,1)."""
+        atlas = np.ascontiguousarray(atlas_hwc)
+        if atlas.ndim == 2:
+            atlas = atlas.reshape(atlas.shape[0], atlas.shape[1], 1)
+        if atlas.ndim != 3 or int(atlas.shape[-1]) != 1:
+            self._fail(f"tiled depth atlas must be HxWx1, got {atlas.shape}")
+        atlas_h, atlas_w, _channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled depth atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = np.ascontiguousarray(atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :])
+            if tile.shape[0] != tile_h or tile.shape[1] != tile_w:
+                self._fail(
+                    f"tiled depth split env {env_idx} got shape {tile.shape}, "
+                    f"expected ({tile_h},{tile_w},1)"
+                )
+            data.staging_env_idx = int(env_idx)
+            if "depth" in data.kinds:
+                self._write_env_staging_slice(data, "depth", tile)
+            # distance_to_image_plane is not in _TILED_SUPPORTED_KINDS this round.
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_depth_atlas_device(self, data: O3DERenderData, atlas_tensor: Any) -> None:
+        """Row-major split of device depth atlas into device_staging (N,H,W,1)."""
+        import torch
+
+        if not torch.is_tensor(atlas_tensor):
+            self._fail("tiled device depth atlas requires a torch tensor")
+        atlas = atlas_tensor.contiguous()
+        if atlas.ndim == 2:
+            atlas = atlas.unsqueeze(-1)
+        if atlas.ndim != 3 or int(atlas.shape[-1]) != 1:
+            self._fail(f"tiled device depth atlas must be HxWx1, got {tuple(atlas.shape)}")
+        atlas_h, atlas_w, _channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled device depth atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :].contiguous()
+            data.staging_env_idx = int(env_idx)
+            if "depth" in data.kinds:
+                self._write_env_device_staging_slice(data, "depth", tile)
             data.filled_env_slices.add(int(env_idx))
 
     def _submit_color(self, view_id: int, pin: dict[str, Any]) -> int:
@@ -4430,8 +4518,12 @@ class O3DERenderer(BaseRenderer):
 
     def _copy_staging_depth(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
         raw = copied["data"]
-        width = int(copied.get("width") or data.width)
-        height = int(copied.get("height") or data.height)
+        if data.tiled_render_product:
+            width = int(copied.get("width") or data.atlas_width)
+            height = int(copied.get("height") or data.atlas_height)
+        else:
+            width = int(copied.get("width") or data.width)
+            height = int(copied.get("height") or data.height)
         channels = copied.get("channels")
         channels_i = int(channels) if channels is not None else 1
         format_name = str(copied.get("format") or copied.get("format_name") or "")
@@ -4470,6 +4562,16 @@ class O3DERenderer(BaseRenderer):
         except O3DERendererError as exc:
             self._fail(str(exc))
         plane = np.ascontiguousarray(converted.reshape(height, width, 1))
+        if data.tiled_render_product:
+            if "distance_to_camera" in data.kinds:
+                self._fail(
+                    "tiled multi_env_strategy does not deliver distance_to_camera yet; "
+                    "fail-closed"
+                )
+            self._split_tiled_depth_atlas_cpu(data, plane)
+            copied = dict(copied)
+            copied["_cpu_depth_atlas"] = plane
+            return copied
         for kind in data.kinds:
             if kind in _IMAGE_PLANE_KINDS:
                 self._write_env_staging_slice(data, kind, plane)
