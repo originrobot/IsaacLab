@@ -209,9 +209,13 @@ _DEPTH_MISS_EPS = 1.0e-3
 _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
-# Tiled atlas path (phase 1 rgb + phase 2 depth / distance_to_image_plane).
-# Other delivered kinds stay fail-closed.
-_TILED_SUPPORTED_KINDS = frozenset({"rgb", "rgba", "depth", "distance_to_image_plane"})
+# Tiled atlas path (phase 1 rgb + phase 2 depth / distance_to_image_plane /
+# distance_to_camera). Other delivered kinds stay fail-closed.
+# distance_to_camera is derived per tile from the same DepthLinear atlas using
+# local tile pixel coordinates (not atlas pixel indices).
+_TILED_SUPPORTED_KINDS = frozenset(
+    {"rgb", "rgba", "depth", "distance_to_image_plane", "distance_to_camera"}
+)
 _HDR_KINDS = frozenset({"rgb_hdr"})
 _MOTION_KINDS = frozenset({"motion_vectors"})
 _ALBEDO_KINDS = frozenset({"albedo"})
@@ -1934,13 +1938,8 @@ class O3DERenderer(BaseRenderer):
             converted = torch.where(miss, torch.full_like(linear, float(far_z)), linear)
         height, width = int(converted.shape[0]), int(converted.shape[1])
         if data.tiled_render_product:
-            if "distance_to_camera" in data.kinds:
-                self._fail(
-                    "tiled multi_env_strategy does not deliver distance_to_camera yet; "
-                    "fail-closed"
-                )
             plane = converted.reshape(height, width, 1).contiguous()
-            self._split_tiled_depth_atlas_device(data, plane)
+            self._split_tiled_depth_atlas_device(data, plane, raw_linear=linear)
             copied["_device_depth_atlas"] = True
             return copied
         plane = converted.reshape(height, width, 1).contiguous()
@@ -3322,8 +3321,19 @@ class O3DERenderer(BaseRenderer):
                 self._write_env_device_staging_slice(data, "rgb", tile[..., :3].contiguous())
             data.filled_env_slices.add(int(env_idx))
 
-    def _split_tiled_depth_atlas_cpu(self, data: O3DERenderData, atlas_hwc: np.ndarray) -> None:
-        """Row-major split of depth atlas HWC into staging (N,H,W,1)."""
+    def _split_tiled_depth_atlas_cpu(
+        self,
+        data: O3DERenderData,
+        atlas_hwc: np.ndarray,
+        *,
+        raw_linear: np.ndarray | None = None,
+    ) -> None:
+        """Row-major split of depth atlas HWC into staging (N,H,W,1).
+
+        Image-plane kinds reuse the clipped atlas tile. ``distance_to_camera``
+        is converted per tile from raw ``DepthLinear`` with **local** tile
+        pixel coordinates and that env's frozen pinhole intrinsics (plan L123).
+        """
         atlas = np.ascontiguousarray(atlas_hwc)
         if atlas.ndim == 2:
             atlas = atlas.reshape(atlas.shape[0], atlas.shape[1], 1)
@@ -3339,6 +3349,24 @@ class O3DERenderer(BaseRenderer):
         tile_h = int(data.height)
         cols = int(data.tiled_cols)
         instance_count = int(data.instance_count)
+        want_dtc = "distance_to_camera" in data.kinds
+        raw_hw: np.ndarray | None = None
+        if want_dtc:
+            if raw_linear is None:
+                self._fail(
+                    "tiled distance_to_camera requires raw DepthLinear atlas for "
+                    "local-pixel conversion; fail-closed"
+                )
+            raw_hw = np.asarray(raw_linear)
+            if raw_hw.ndim == 3 and raw_hw.shape[-1] == 1:
+                raw_hw = raw_hw[..., 0]
+            if raw_hw.ndim != 2 or int(raw_hw.shape[0]) != atlas_h or int(raw_hw.shape[1]) != atlas_w:
+                self._fail(
+                    f"tiled distance_to_camera raw atlas shape {getattr(raw_hw, 'shape', None)} "
+                    f"does not match declared {atlas_h}x{atlas_w}; fail-closed"
+                )
+        near_z, far_z = data.clipping_range
+        behavior = str(self.cfg.depth_clipping_behavior)
         for env_idx in range(instance_count):
             col = env_idx % cols
             row = env_idx // cols
@@ -3355,10 +3383,51 @@ class O3DERenderer(BaseRenderer):
             for kind in data.kinds:
                 if kind in _IMAGE_PLANE_KINDS:
                     self._write_env_staging_slice(data, kind, tile)
+            if want_dtc:
+                assert raw_hw is not None
+                frozen = None
+                if data.frozen_intrinsics is not None and 0 <= env_idx < len(data.frozen_intrinsics):
+                    frozen = data.frozen_intrinsics[env_idx]
+                if frozen is None:
+                    self._fail(
+                        "distance_to_camera requires frozen pinhole intrinsics "
+                        f"for env_idx={env_idx}; refusing to guess fx/fy/cx/cy"
+                    )
+                fx, fy, cx, cy = (float(value) for value in frozen)
+                raw_tile = np.ascontiguousarray(raw_hw[y0 : y0 + tile_h, x0 : x0 + tile_w])
+                try:
+                    # Local (u,v) in [0, tile_w) / [0, tile_h) — not atlas indices.
+                    radial = apply_distance_to_camera(
+                        raw_tile,
+                        near=near_z,
+                        far=far_z,
+                        behavior=behavior,
+                        fx=fx,
+                        fy=fy,
+                        cx=cx,
+                        cy=cy,
+                    )
+                except O3DERendererError as exc:
+                    self._fail(str(exc))
+                self._write_env_staging_slice(
+                    data,
+                    "distance_to_camera",
+                    np.ascontiguousarray(radial.reshape(tile_h, tile_w, 1)),
+                )
             data.filled_env_slices.add(int(env_idx))
 
-    def _split_tiled_depth_atlas_device(self, data: O3DERenderData, atlas_tensor: Any) -> None:
-        """Row-major split of device depth atlas into device_staging (N,H,W,1)."""
+    def _split_tiled_depth_atlas_device(
+        self,
+        data: O3DERenderData,
+        atlas_tensor: Any,
+        *,
+        raw_linear: Any | None = None,
+    ) -> None:
+        """Row-major split of device depth atlas into device_staging (N,H,W,1).
+
+        ``distance_to_camera`` uses local tile pixel coordinates with each
+        env's frozen pinhole intrinsics (same formula as the serial path).
+        """
         import torch
 
         if not torch.is_tensor(atlas_tensor):
@@ -3378,6 +3447,24 @@ class O3DERenderer(BaseRenderer):
         tile_h = int(data.height)
         cols = int(data.tiled_cols)
         instance_count = int(data.instance_count)
+        want_dtc = "distance_to_camera" in data.kinds
+        raw_hw = None
+        if want_dtc:
+            if raw_linear is None or not torch.is_tensor(raw_linear):
+                self._fail(
+                    "tiled distance_to_camera requires raw DepthLinear device atlas for "
+                    "local-pixel conversion; fail-closed"
+                )
+            raw_hw = raw_linear.contiguous()
+            if raw_hw.ndim == 3 and int(raw_hw.shape[-1]) == 1:
+                raw_hw = raw_hw[..., 0]
+            if raw_hw.ndim != 2 or int(raw_hw.shape[0]) != atlas_h or int(raw_hw.shape[1]) != atlas_w:
+                self._fail(
+                    f"tiled distance_to_camera raw device atlas shape {tuple(raw_hw.shape)} "
+                    f"does not match declared {atlas_h}x{atlas_w}; fail-closed"
+                )
+        near_z, far_z = data.clipping_range
+        behavior = str(self.cfg.depth_clipping_behavior)
         for env_idx in range(instance_count):
             col = env_idx % cols
             row = env_idx // cols
@@ -3389,6 +3476,39 @@ class O3DERenderer(BaseRenderer):
             for kind in data.kinds:
                 if kind in _IMAGE_PLANE_KINDS:
                     self._write_env_device_staging_slice(data, kind, tile)
+            if want_dtc:
+                assert raw_hw is not None
+                frozen = None
+                if data.frozen_intrinsics is not None and 0 <= env_idx < len(data.frozen_intrinsics):
+                    frozen = data.frozen_intrinsics[env_idx]
+                if frozen is None:
+                    self._fail(
+                        "distance_to_camera requires frozen pinhole intrinsics "
+                        f"for env_idx={env_idx}; refusing to guess fx/fy/cx/cy"
+                    )
+                fx, fy, cx, cy = (float(value) for value in frozen)
+                raw_tile = raw_hw[y0 : y0 + tile_h, x0 : x0 + tile_w]
+                plane_tile = tile[..., 0]
+                # Local pixel-center ray scale (not atlas u/v).
+                u = torch.arange(tile_w, dtype=torch.float32, device=plane_tile.device)
+                v = torch.arange(tile_h, dtype=torch.float32, device=plane_tile.device)
+                x = (u.unsqueeze(0) + 0.5 - cx) / fx
+                y = (v.unsqueeze(1) + 0.5 - cy) / fy
+                scale = torch.sqrt(1.0 + x * x + y * y)
+                radial = plane_tile * scale
+                far_miss = raw_tile >= (float(far_z) - float(_DEPTH_MISS_EPS))
+                radial = torch.where(far_miss, plane_tile, radial)
+                too_far = radial > float(far_z)
+                radial = torch.where(too_far, torch.full_like(radial, float("inf")), radial)
+                if behavior == "zero":
+                    radial = torch.where(torch.isinf(radial), torch.zeros_like(radial), radial)
+                elif behavior == "max":
+                    radial = torch.where(
+                        torch.isinf(radial), torch.full_like(radial, float(far_z)), radial
+                    )
+                self._write_env_device_staging_slice(
+                    data, "distance_to_camera", radial.reshape(tile_h, tile_w, 1).contiguous()
+                )
             data.filled_env_slices.add(int(env_idx))
 
     def _submit_color(self, view_id: int, pin: dict[str, Any]) -> int:
@@ -4567,12 +4687,7 @@ class O3DERenderer(BaseRenderer):
             self._fail(str(exc))
         plane = np.ascontiguousarray(converted.reshape(height, width, 1))
         if data.tiled_render_product:
-            if "distance_to_camera" in data.kinds:
-                self._fail(
-                    "tiled multi_env_strategy does not deliver distance_to_camera yet; "
-                    "fail-closed"
-                )
-            self._split_tiled_depth_atlas_cpu(data, plane)
+            self._split_tiled_depth_atlas_cpu(data, plane, raw_linear=linear)
             copied = dict(copied)
             copied["_cpu_depth_atlas"] = plane
             return copied
