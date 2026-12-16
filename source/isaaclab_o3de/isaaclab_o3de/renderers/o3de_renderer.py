@@ -210,11 +210,13 @@ _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 # Tiled atlas path (phase 1 rgb + phase 2 depth / distance_to_image_plane /
-# distance_to_camera / semantic_segmentation / instance_segmentation). Other
-# delivered kinds stay fail-closed. distance_to_camera is derived per tile from
-# the same DepthLinear atlas using local tile pixel coordinates (not atlas pixel
-# indices). semantic_segmentation and instance_segmentation split the IdOutput
-# atlas by integer pixel copy only (no interpolation of class / instance ids).
+# distance_to_camera / semantic_segmentation / instance_segmentation / rgb_hdr).
+# Other delivered kinds stay fail-closed. distance_to_camera is derived per tile
+# from the same DepthLinear atlas using local tile pixel coordinates (not atlas
+# pixel indices). semantic_segmentation and instance_segmentation split the
+# IdOutput atlas by integer pixel copy only (no interpolation of class /
+# instance ids). rgb_hdr splits DisplayMapperPass.Input (R16G16B16A16_FLOAT)
+# atlas to 3ch float32 with the same row-major tile layout as rgb.
 _TILED_SUPPORTED_KINDS = frozenset(
     {
         "rgb",
@@ -224,6 +226,7 @@ _TILED_SUPPORTED_KINDS = frozenset(
         "distance_to_camera",
         "semantic_segmentation",
         "instance_segmentation",
+        "rgb_hdr",
     }
 )
 _HDR_KINDS = frozenset({"rgb_hdr"})
@@ -1761,6 +1764,10 @@ class O3DERenderer(BaseRenderer):
                 rgb = rgb[..., :3].contiguous()
             else:
                 self._fail(f"rgb_hdr device tensor has unexpected shape {tuple(rgb.shape)}")
+            if data.tiled_render_product:
+                self._split_tiled_hdr_atlas_device(data, rgb)
+                copied["_device_rgb_hdr_atlas"] = True
+                return copied
             if "rgb_hdr" in data.kinds:
                 self._write_env_device_staging_slice(data, "rgb_hdr", rgb)
             copied["_device_rgb_hdr"] = True
@@ -3186,6 +3193,8 @@ class O3DERenderer(BaseRenderer):
         submissions: list[tuple[str, int]] = []
         if needs_color_aov(data.kinds):
             submissions.append(("color", OFFSCREEN_AOV_COLOR))
+        if needs_hdr_aov(data.kinds):
+            submissions.append(("hdr", OFFSCREEN_AOV_COLOR))
         if needs_depth_aov(data.kinds):
             submissions.append(("depth", OFFSCREEN_AOV_DEPTH_LINEAR))
         if needs_segmentation_aov(data.kinds):
@@ -3218,6 +3227,8 @@ class O3DERenderer(BaseRenderer):
         data.pending_capture_ledgers.clear()
         data.last_frame_ledger = None
         view_id = int(data.view_ids[0])
+        if needs_hdr_aov(data.kinds):
+            self._resolve_hdr_hierarchy(view_id)
         self._enforce_vram_budget(
             where="render:tiled_atlas",
             width=int(data.atlas_width),
@@ -3267,7 +3278,16 @@ class O3DERenderer(BaseRenderer):
             if not first_submit:
                 data.pending_capture_id = None
             first_submit = False
-            capture_id = self._submit_aov(view_id, pin, aov)
+            if submit_kind == "hdr":
+                capture_id = self._submit_aov(
+                    view_id,
+                    pin,
+                    aov,
+                    slot_name=_HDR_SLOT_NAME,
+                    pass_hierarchy=list(self._hdr_hierarchy_by_view[view_id]),
+                )
+            else:
+                capture_id = self._submit_aov(view_id, pin, aov)
             pin["capture_id"] = int(capture_id)
             data.pending_pin = _pin_values(pin)
             data.pending_capture_id = int(capture_id)
@@ -3358,6 +3378,72 @@ class O3DERenderer(BaseRenderer):
                 self._write_env_device_staging_slice(data, "rgba", rgba)
             if "rgb" in data.kinds:
                 self._write_env_device_staging_slice(data, "rgb", tile[..., :3].contiguous())
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_hdr_atlas_cpu(self, data: O3DERenderData, atlas_hwc: np.ndarray) -> None:
+        """Row-major split of rgb_hdr atlas HWC float32 into staging (N,H,W,3)."""
+        atlas = np.ascontiguousarray(atlas_hwc)
+        if atlas.ndim != 3 or int(atlas.shape[-1]) < 3:
+            self._fail(f"tiled rgb_hdr atlas must be HxWx3+, got {atlas.shape}")
+        atlas_h, atlas_w, channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled rgb_hdr atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = np.ascontiguousarray(atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :3])
+            if tile.shape[0] != tile_h or tile.shape[1] != tile_w:
+                self._fail(
+                    f"tiled rgb_hdr split env {env_idx} got shape {tile.shape}, "
+                    f"expected ({tile_h},{tile_w},3)"
+                )
+            data.staging_env_idx = int(env_idx)
+            if "rgb_hdr" in data.kinds:
+                self._write_env_staging_slice(data, "rgb_hdr", tile)
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_hdr_atlas_device(self, data: O3DERenderData, atlas_tensor: Any) -> None:
+        """Row-major split of device rgb_hdr atlas into device_staging (N,H,W,3)."""
+        import torch
+
+        if not torch.is_tensor(atlas_tensor):
+            self._fail("tiled device rgb_hdr atlas requires a torch tensor")
+        atlas = atlas_tensor.contiguous()
+        if atlas.ndim != 3 or int(atlas.shape[-1]) < 3:
+            self._fail(f"tiled device rgb_hdr atlas must be HxWx3+, got {tuple(atlas.shape)}")
+        atlas_h, atlas_w, _channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled device rgb_hdr atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :3].contiguous()
+            if int(tile.shape[0]) != tile_h or int(tile.shape[1]) != tile_w:
+                self._fail(
+                    f"tiled device rgb_hdr split env {env_idx} got shape {tuple(tile.shape)}, "
+                    f"expected ({tile_h},{tile_w},3)"
+                )
+            data.staging_env_idx = int(env_idx)
+            if "rgb_hdr" in data.kinds:
+                self._write_env_device_staging_slice(data, "rgb_hdr", tile)
             data.filled_env_slices.add(int(env_idx))
 
     def _split_tiled_depth_atlas_cpu(
@@ -4630,8 +4716,12 @@ class O3DERenderer(BaseRenderer):
 
     def _copy_staging_hdr(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
         raw = copied["data"]
-        width = int(copied.get("width") or data.width)
-        height = int(copied.get("height") or data.height)
+        if data.tiled_render_product:
+            width = int(copied.get("width") or data.atlas_width)
+            height = int(copied.get("height") or data.atlas_height)
+        else:
+            width = int(copied.get("width") or data.width)
+            height = int(copied.get("height") or data.height)
         format_name = str(copied.get("format") or copied.get("format_name") or "")
         if not is_hdr_r16g16b16a16_float(format_name):
             self._fail(
@@ -4650,6 +4740,11 @@ class O3DERenderer(BaseRenderer):
             )
         except O3DERendererError as exc:
             self._fail(str(exc))
+        if data.tiled_render_product:
+            self._split_tiled_hdr_atlas_cpu(data, rgb)
+            copied = dict(copied)
+            copied["_cpu_rgb_hdr_atlas"] = rgb
+            return copied
         if "rgb_hdr" in data.kinds:
             self._write_env_staging_slice(data, "rgb_hdr", rgb)
         copied = dict(copied)
