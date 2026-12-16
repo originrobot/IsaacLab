@@ -210,13 +210,17 @@ _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 # Tiled atlas path (phase 1 rgb + phase 2 depth / distance_to_image_plane /
-# distance_to_camera / semantic_segmentation / instance_segmentation / rgb_hdr).
-# Other delivered kinds stay fail-closed. distance_to_camera is derived per tile
-# from the same DepthLinear atlas using local tile pixel coordinates (not atlas
-# pixel indices). semantic_segmentation and instance_segmentation split the
-# IdOutput atlas by integer pixel copy only (no interpolation of class /
-# instance ids). rgb_hdr splits DisplayMapperPass.Input (R16G16B16A16_FLOAT)
-# atlas to 3ch float32 with the same row-major tile layout as rgb.
+# distance_to_camera / semantic_segmentation / instance_segmentation / rgb_hdr /
+# motion_vectors). Other delivered kinds stay fail-closed. distance_to_camera
+# is derived per tile from the same DepthLinear atlas using local tile pixel
+# coordinates (not atlas pixel indices). semantic_segmentation and
+# instance_segmentation split the IdOutput atlas by integer pixel copy only
+# (no interpolation of class / instance ids). rgb_hdr splits
+# DisplayMapperPass.Input (R16G16B16A16_FLOAT) atlas to 3ch float32 with the
+# same row-major tile layout as rgb. motion_vectors splits
+# MotionVectorPass.MotionVectorOutput (R16G16_FLOAT) atlas to 2ch float32;
+# each tile View keeps its own previous view-projection (CameraMotionVector
+# must submit before other AOVs that Tick→UpdateSrg).
 _TILED_SUPPORTED_KINDS = frozenset(
     {
         "rgb",
@@ -227,6 +231,7 @@ _TILED_SUPPORTED_KINDS = frozenset(
         "semantic_segmentation",
         "instance_segmentation",
         "rgb_hdr",
+        "motion_vectors",
     }
 )
 _HDR_KINDS = frozenset({"rgb_hdr"})
@@ -1838,6 +1843,10 @@ class O3DERenderer(BaseRenderer):
                 vecs = torch.zeros_like(vecs)
             else:
                 vecs = torch.where(finite, vecs, torch.zeros_like(vecs))
+        if data.tiled_render_product:
+            self._split_tiled_motion_atlas_device(data, vecs.contiguous())
+            copied["_device_motion_vectors_atlas"] = True
+            return copied
         if "motion_vectors" in data.kinds:
             self._write_env_device_staging_slice(data, "motion_vectors", vecs.contiguous())
         copied["_device_motion_vectors"] = True
@@ -3191,6 +3200,10 @@ class O3DERenderer(BaseRenderer):
                 f"{sorted(_TILED_SUPPORTED_KINDS)}; got unsupported kinds {unsupported}"
             )
         submissions: list[tuple[str, int]] = []
+        # Motion must be first: later color/depth/hdr waits call Tick → UpdateSrg,
+        # which copies current VP onto previous VP and collapses CameraMotionVector.
+        if needs_motion_aov(data.kinds):
+            submissions.append(("motion", OFFSCREEN_AOV_COLOR))
         if needs_color_aov(data.kinds):
             submissions.append(("color", OFFSCREEN_AOV_COLOR))
         if needs_hdr_aov(data.kinds):
@@ -3229,6 +3242,8 @@ class O3DERenderer(BaseRenderer):
         view_id = int(data.view_ids[0])
         if needs_hdr_aov(data.kinds):
             self._resolve_hdr_hierarchy(view_id)
+        if needs_motion_aov(data.kinds):
+            self._resolve_motion_hierarchy(view_id)
         self._enforce_vram_budget(
             where="render:tiled_atlas",
             width=int(data.atlas_width),
@@ -3236,7 +3251,8 @@ class O3DERenderer(BaseRenderer):
         )
         # Re-push tile poses immediately before capture. Viewport/camera sync can
         # overwrite View matrices between update_camera and submit; re-applying
-        # keeps each atlas cell on its env camera for this frame.
+        # keeps each atlas cell on its env camera for this frame. Native pose setter
+        # must not UpdateSrg (that would collapse previous VP before motion submit).
         if data.env_positions is not None and data.env_orientations is not None:
             pos = np.ascontiguousarray(data.env_positions, dtype=np.float32).reshape(-1, 3)
             quat = np.ascontiguousarray(data.env_orientations, dtype=np.float32).reshape(-1, 4)
@@ -3260,6 +3276,8 @@ class O3DERenderer(BaseRenderer):
                             f"{type(exc).__name__}: {exc}"
                         )
         # Warm the atlas once so DX12 shared-export does not capture a stale Output.
+        # Skip when motion AOVs are requested: an extra Tick here would run
+        # View::UpdateSrg and collapse the motion increment for this frame.
         if not needs_motion_aov(data.kinds):
             try:
                 self._host_call("tick")
@@ -3285,6 +3303,14 @@ class O3DERenderer(BaseRenderer):
                     aov,
                     slot_name=_HDR_SLOT_NAME,
                     pass_hierarchy=list(self._hdr_hierarchy_by_view[view_id]),
+                )
+            elif submit_kind == "motion":
+                capture_id = self._submit_aov(
+                    view_id,
+                    pin,
+                    aov,
+                    slot_name=_MOTION_SLOT_NAME,
+                    pass_hierarchy=list(self._motion_hierarchy_by_view[view_id]),
                 )
             else:
                 capture_id = self._submit_aov(view_id, pin, aov)
@@ -3444,6 +3470,75 @@ class O3DERenderer(BaseRenderer):
             data.staging_env_idx = int(env_idx)
             if "rgb_hdr" in data.kinds:
                 self._write_env_device_staging_slice(data, "rgb_hdr", tile)
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_motion_atlas_cpu(self, data: O3DERenderData, atlas_hwc: np.ndarray) -> None:
+        """Row-major split of motion_vectors atlas HWC float32 into staging (N,H,W,2).
+
+        Integer slice only — no resize/interpolation of continuous UV motion.
+        """
+        atlas = np.ascontiguousarray(atlas_hwc)
+        if atlas.ndim != 3 or int(atlas.shape[-1]) != 2:
+            self._fail(f"tiled motion_vectors atlas must be HxWx2, got {atlas.shape}")
+        atlas_h, atlas_w, _channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled motion_vectors atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = np.ascontiguousarray(atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :2])
+            if tile.shape[0] != tile_h or tile.shape[1] != tile_w:
+                self._fail(
+                    f"tiled motion_vectors split env {env_idx} got shape {tile.shape}, "
+                    f"expected ({tile_h},{tile_w},2)"
+                )
+            data.staging_env_idx = int(env_idx)
+            if "motion_vectors" in data.kinds:
+                self._write_env_staging_slice(data, "motion_vectors", tile)
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_motion_atlas_device(self, data: O3DERenderData, atlas_tensor: Any) -> None:
+        """Row-major split of device motion_vectors atlas into device_staging (N,H,W,2)."""
+        import torch
+
+        if not torch.is_tensor(atlas_tensor):
+            self._fail("tiled device motion_vectors atlas requires a torch tensor")
+        atlas = atlas_tensor.contiguous()
+        if atlas.ndim != 3 or int(atlas.shape[-1]) != 2:
+            self._fail(f"tiled device motion_vectors atlas must be HxWx2, got {tuple(atlas.shape)}")
+        atlas_h, atlas_w, _channels = (int(v) for v in atlas.shape)
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled device motion_vectors atlas size {atlas_w}x{atlas_h} does not match "
+                f"declared {data.atlas_width}x{data.atlas_height}"
+            )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            tile = atlas[y0 : y0 + tile_h, x0 : x0 + tile_w, :2].contiguous()
+            if int(tile.shape[0]) != tile_h or int(tile.shape[1]) != tile_w:
+                self._fail(
+                    f"tiled device motion_vectors split env {env_idx} got shape {tuple(tile.shape)}, "
+                    f"expected ({tile_h},{tile_w},2)"
+                )
+            data.staging_env_idx = int(env_idx)
+            if "motion_vectors" in data.kinds:
+                self._write_env_device_staging_slice(data, "motion_vectors", tile)
             data.filled_env_slices.add(int(env_idx))
 
     def _split_tiled_depth_atlas_cpu(
@@ -4753,8 +4848,12 @@ class O3DERenderer(BaseRenderer):
 
     def _copy_staging_motion(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
         raw = copied["data"]
-        width = int(copied.get("width") or data.width)
-        height = int(copied.get("height") or data.height)
+        if data.tiled_render_product:
+            width = int(copied.get("width") or data.atlas_width)
+            height = int(copied.get("height") or data.atlas_height)
+        else:
+            width = int(copied.get("width") or data.width)
+            height = int(copied.get("height") or data.height)
         format_name = str(copied.get("format") or copied.get("format_name") or "")
         if not is_motion_r16g16_float(format_name):
             self._fail(
@@ -4778,6 +4877,11 @@ class O3DERenderer(BaseRenderer):
             )
         except O3DERendererError as exc:
             self._fail(str(exc))
+        if data.tiled_render_product:
+            self._split_tiled_motion_atlas_cpu(data, vecs)
+            copied = dict(copied)
+            copied["_cpu_motion_vectors_atlas"] = vecs
+            return copied
         if "motion_vectors" in data.kinds:
             self._write_env_staging_slice(data, "motion_vectors", vecs)
         copied = dict(copied)
