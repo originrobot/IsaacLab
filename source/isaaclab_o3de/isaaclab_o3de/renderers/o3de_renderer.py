@@ -210,11 +210,20 @@ _COLOR_KINDS = frozenset({"rgb", "rgba"})
 _DEPTH_KINDS = frozenset({"depth", "distance_to_image_plane", "distance_to_camera"})
 _IMAGE_PLANE_KINDS = frozenset({"depth", "distance_to_image_plane"})
 # Tiled atlas path (phase 1 rgb + phase 2 depth / distance_to_image_plane /
-# distance_to_camera). Other delivered kinds stay fail-closed.
-# distance_to_camera is derived per tile from the same DepthLinear atlas using
-# local tile pixel coordinates (not atlas pixel indices).
+# distance_to_camera / semantic_segmentation). Other delivered kinds stay
+# fail-closed. distance_to_camera is derived per tile from the same DepthLinear
+# atlas using local tile pixel coordinates (not atlas pixel indices).
+# semantic_segmentation splits the IdOutput atlas by integer pixel copy only
+# (no interpolation of class ids). instance_segmentation remains fail-closed.
 _TILED_SUPPORTED_KINDS = frozenset(
-    {"rgb", "rgba", "depth", "distance_to_image_plane", "distance_to_camera"}
+    {
+        "rgb",
+        "rgba",
+        "depth",
+        "distance_to_image_plane",
+        "distance_to_camera",
+        "semantic_segmentation",
+    }
 )
 _HDR_KINDS = frozenset({"rgb_hdr"})
 _MOTION_KINDS = frozenset({"motion_vectors"})
@@ -2000,6 +2009,14 @@ class O3DERenderer(BaseRenderer):
             written = written[..., 0]
         if written.ndim != 2:
             self._fail(f"IdOutput device tensor must be HxW, got {tuple(written.shape)}")
+        expected_w = int(data.atlas_width) if data.tiled_render_product else int(data.width)
+        expected_h = int(data.atlas_height) if data.tiled_render_product else int(data.height)
+        height, width = int(written.shape[0]), int(written.shape[1])
+        if width != expected_w or height != expected_h:
+            label = "tiled atlas" if data.tiled_render_product else "offscreen view"
+            self._fail(
+                f"IdOutput size {width}x{height} does not match {label} {expected_w}x{expected_h}"
+            )
         if self.cfg.colorize_semantic_segmentation or self.cfg.colorize_instance_segmentation:
             self._fail(
                 "experimental_nvidia_dx12_cuda does not implement GPU colorize for segmentation; "
@@ -2007,7 +2024,19 @@ class O3DERenderer(BaseRenderer):
             )
         self._ensure_segmentation_maps(data)
         assert self._written_to_instance is not None and self._written_to_semantic is not None
-        height, width = int(written.shape[0]), int(written.shape[1])
+        if data.tiled_render_product:
+            remapped: dict[str, Any] = {}
+            if "instance_segmentation" in data.kinds:
+                remapped["instance_segmentation"] = self._remap_ids_torch(
+                    written, self._written_to_instance
+                )
+            if "semantic_segmentation" in data.kinds:
+                remapped["semantic_segmentation"] = self._remap_ids_torch(
+                    written, self._written_to_semantic
+                )
+            self._split_tiled_segmentation_atlas_device(data, remapped)
+            copied["_device_segmentation_written"] = True
+            return copied
         if "instance_segmentation" in data.kinds:
             inst = self._remap_ids_torch(written, self._written_to_instance)
             self._write_env_device_staging_slice(data, "instance_segmentation", inst.reshape(height, width, 1))
@@ -3158,6 +3187,8 @@ class O3DERenderer(BaseRenderer):
             submissions.append(("color", OFFSCREEN_AOV_COLOR))
         if needs_depth_aov(data.kinds):
             submissions.append(("depth", OFFSCREEN_AOV_DEPTH_LINEAR))
+        if needs_segmentation_aov(data.kinds):
+            submissions.append(("segmentation", OFFSCREEN_AOV_SEGMENTATION_ID))
         if not submissions:
             self._fail(f"tiled render() has no deliverable AOV for kinds {data.kinds}")
         if int(data.atlas_width) <= 0 or int(data.atlas_height) <= 0:
@@ -3172,6 +3203,13 @@ class O3DERenderer(BaseRenderer):
                     f"frame_transport={transport} but requested kinds "
                     f"{list(bad)} are outside the GPU-copy device support surface; "
                     "fail-closed (set frame_transport='cpu_readback' to force CPU)"
+                )
+            if needs_segmentation_aov(data.kinds) and (
+                bool(self.cfg.colorize_semantic_segmentation)
+                or bool(self.cfg.colorize_instance_segmentation)
+            ):
+                self._mark_transport_fallback(
+                    "GPU path does not implement segmentation colorize; falling back to CPU readback"
                 )
         data.filled_env_slices.clear()
         data.staging_by_kind.clear()
@@ -3508,6 +3546,118 @@ class O3DERenderer(BaseRenderer):
                     )
                 self._write_env_device_staging_slice(
                     data, "distance_to_camera", radial.reshape(tile_h, tile_w, 1).contiguous()
+                )
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_segmentation_atlas_cpu(
+        self,
+        data: O3DERenderData,
+        remapped_by_kind: dict[str, np.ndarray],
+        *,
+        colorize_semantic: bool,
+        colorize_instance: bool,
+    ) -> None:
+        """Row-major integer-index split of remapped IdOutput atlas into staging (N,H,W,C).
+
+        Class / instance ids are copied pixel-for-pixel. No resize or interpolation is
+        allowed — new ids must not appear that were absent from the source atlas cell.
+        """
+        from isaaclab_o3de.scene_import.segmentation_labels import colorize_id_image
+
+        if not remapped_by_kind:
+            self._fail("tiled segmentation split received no remapped kind atlases")
+        sample = next(iter(remapped_by_kind.values()))
+        atlas = np.ascontiguousarray(sample)
+        if atlas.ndim != 2:
+            self._fail(f"tiled segmentation atlas must be HxW, got {atlas.shape}")
+        atlas_h, atlas_w = int(atlas.shape[0]), int(atlas.shape[1])
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled segmentation atlas size {atlas_w}x{atlas_h} does not match declared "
+                f"{data.atlas_width}x{data.atlas_height}"
+            )
+        for kind, arr in remapped_by_kind.items():
+            hw = np.ascontiguousarray(arr)
+            if hw.shape != (atlas_h, atlas_w):
+                self._fail(
+                    f"tiled segmentation kind {kind} shape {hw.shape} does not match "
+                    f"atlas {atlas_h}x{atlas_w}"
+                )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            data.staging_env_idx = int(env_idx)
+            for kind, arr in remapped_by_kind.items():
+                # Pure integer indexing — no interpolate / resize.
+                tile = np.ascontiguousarray(arr[y0 : y0 + tile_h, x0 : x0 + tile_w])
+                if tile.shape != (tile_h, tile_w):
+                    self._fail(
+                        f"tiled segmentation split env {env_idx} kind {kind} got shape "
+                        f"{tile.shape}, expected ({tile_h},{tile_w})"
+                    )
+                want_colorize = (
+                    (kind == "semantic_segmentation" and colorize_semantic)
+                    or (kind == "instance_segmentation" and colorize_instance)
+                )
+                if want_colorize:
+                    image = colorize_id_image(tile)
+                else:
+                    image = np.ascontiguousarray(tile.reshape(tile_h, tile_w, 1))
+                self._write_env_staging_slice(data, kind, image)
+            data.filled_env_slices.add(int(env_idx))
+
+    def _split_tiled_segmentation_atlas_device(
+        self,
+        data: O3DERenderData,
+        remapped_by_kind: dict[str, Any],
+    ) -> None:
+        """Row-major integer-index split of remapped device IdOutput atlas (N,H,W,1).
+
+        GPU path does not colorize; caller must already fail-closed when colorize is on.
+        """
+        import torch
+
+        if not remapped_by_kind:
+            self._fail("tiled device segmentation split received no remapped kind atlases")
+        sample = next(iter(remapped_by_kind.values()))
+        if not torch.is_tensor(sample):
+            self._fail("tiled device segmentation atlas requires a torch tensor")
+        atlas = sample.contiguous()
+        if atlas.ndim != 2:
+            self._fail(f"tiled device segmentation atlas must be HxW, got {tuple(atlas.shape)}")
+        atlas_h, atlas_w = int(atlas.shape[0]), int(atlas.shape[1])
+        if atlas_w != int(data.atlas_width) or atlas_h != int(data.atlas_height):
+            self._fail(
+                f"tiled device segmentation atlas size {atlas_w}x{atlas_h} does not match "
+                f"declared {data.atlas_width}x{data.atlas_height}"
+            )
+        for kind, arr in remapped_by_kind.items():
+            if not torch.is_tensor(arr) or tuple(arr.shape) != (atlas_h, atlas_w):
+                self._fail(
+                    f"tiled device segmentation kind {kind} shape "
+                    f"{None if not torch.is_tensor(arr) else tuple(arr.shape)} does not match "
+                    f"atlas {atlas_h}x{atlas_w}"
+                )
+        tile_w = int(data.width)
+        tile_h = int(data.height)
+        cols = int(data.tiled_cols)
+        instance_count = int(data.instance_count)
+        for env_idx in range(instance_count):
+            col = env_idx % cols
+            row = env_idx // cols
+            y0 = row * tile_h
+            x0 = col * tile_w
+            data.staging_env_idx = int(env_idx)
+            for kind, arr in remapped_by_kind.items():
+                tile = arr[y0 : y0 + tile_h, x0 : x0 + tile_w].contiguous()
+                self._write_env_device_staging_slice(
+                    data, kind, tile.reshape(tile_h, tile_w, 1).contiguous()
                 )
             data.filled_env_slices.add(int(env_idx))
 
@@ -4865,8 +5015,12 @@ class O3DERenderer(BaseRenderer):
 
     def _copy_staging_segmentation(self, data: O3DERenderData, copied: dict[str, Any]) -> dict[str, Any]:
         raw = copied["data"]
-        width = int(copied.get("width") or data.width)
-        height = int(copied.get("height") or data.height)
+        if data.tiled_render_product:
+            width = int(copied.get("width") or data.atlas_width)
+            height = int(copied.get("height") or data.atlas_height)
+        else:
+            width = int(copied.get("width") or data.width)
+            height = int(copied.get("height") or data.height)
         format_name = str(copied.get("format") or copied.get("format_name") or "")
         aov = int(copied.get("aov") or 0)
         sample_count = copied.get("sample_count") or copied.get("sampleCount")
@@ -4881,9 +5035,12 @@ class O3DERenderer(BaseRenderer):
             )
         if format_name and not _is_r32_uint_format(format_name, channels=1, aov=aov):
             self._fail(f"IdOutput requires R32_UINT, got format={format_name!r}; fail-closed")
-        if width != data.width or height != data.height:
+        expected_w = int(data.atlas_width) if data.tiled_render_product else int(data.width)
+        expected_h = int(data.atlas_height) if data.tiled_render_product else int(data.height)
+        if width != expected_w or height != expected_h:
+            label = "tiled atlas" if data.tiled_render_product else "offscreen view"
             self._fail(
-                f"IdOutput size {width}x{height} does not match offscreen view {data.width}x{data.height}"
+                f"IdOutput size {width}x{height} does not match {label} {expected_w}x{expected_h}"
             )
         import numpy as np
         from isaaclab_o3de.scene_import.segmentation_labels import colorize_id_image, remap_object_ids
@@ -4896,6 +5053,21 @@ class O3DERenderer(BaseRenderer):
         written = np.frombuffer(raw[:expected], dtype=np.uint32).reshape(height, width)
         self._ensure_segmentation_maps(data)
         assert self._written_to_instance is not None and self._written_to_semantic is not None
+        if data.tiled_render_product:
+            remapped: dict[str, np.ndarray] = {}
+            if "instance_segmentation" in data.kinds:
+                remapped["instance_segmentation"] = remap_object_ids(written, self._written_to_instance)
+            if "semantic_segmentation" in data.kinds:
+                remapped["semantic_segmentation"] = remap_object_ids(written, self._written_to_semantic)
+            self._split_tiled_segmentation_atlas_cpu(
+                data,
+                remapped,
+                colorize_semantic=bool(self.cfg.colorize_semantic_segmentation),
+                colorize_instance=bool(self.cfg.colorize_instance_segmentation),
+            )
+            copied = dict(copied)
+            copied["_cpu_segmentation_written"] = written
+            return copied
         if "instance_segmentation" in data.kinds:
             inst = remap_object_ids(written, self._written_to_instance)
             if self.cfg.colorize_instance_segmentation:
