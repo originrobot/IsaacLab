@@ -126,6 +126,15 @@ class NativeO3DEVisualizer(BaseVisualizer):
                 if info["generation"] != self.generation:
                     raise RuntimeError("mapped scene generation changed during initialization")
                 if all(v["model_ready"] for o in info["objects"] for v in o["visuals"]):
+                    if hasattr(native, "apply_task_lighting"):
+                        from isaaclab_o3de.native.task_lighting import apply_stage_lighting
+
+                        apply_stage_lighting(
+                            sim.stage,
+                            native,
+                            ticks=30,
+                            tick_fn=self._context.tick_if_idle,
+                        )
                     self._is_initialized = True
                     return
                 # Viewport holder always pumps through tick_if_idle (renderer is unique tick_owner).

@@ -1488,6 +1488,7 @@ class O3DERenderer(BaseRenderer):
         self._last_native_frame_id: int | None = None
         self._last_native_transform_payload: bytes | None = None
         self._stage: Any = None
+        self._task_lighting: Any = None
         self._prepared_num_envs: int | None = None
         self._scene_binding: Any | None = None
         self._mapping_proof: list[dict[str, Any]] | None = None
@@ -2463,6 +2464,28 @@ class O3DERenderer(BaseRenderer):
             len(binding.paths),
             self._scene_load_ticks,
         )
+        native_for_lights = ctx.native_module() if hasattr(ctx, "native_module") else native
+        if native_for_lights is not None and hasattr(native_for_lights, "apply_task_lighting"):
+            from isaaclab_o3de.native.task_lighting import TaskLightingError, apply_stage_lighting
+
+            try:
+                lighting = apply_stage_lighting(
+                    stage,
+                    native_for_lights,
+                    ticks=30,
+                    tick_fn=ctx.tick,
+                )
+            except TaskLightingError as exc:
+                self._fail(f"failed to align O3DE sky/lights from USD stage: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                self._fail(f"failed to align O3DE sky/lights from USD stage: {type(exc).__name__}: {exc}")
+            self._task_lighting = lighting
+            logger.info(
+                "O3DERenderer applied task lighting mode=%s skybox=%s sun_enabled=%s",
+                lighting["plan"].get("mode"),
+                lighting["plan"].get("skybox"),
+                lighting["plan"].get("sun_enabled"),
+            )
 
     def _wait_mapped_scene_ready(self, generation: int, *, tick_budget: int = 300) -> None:
         ctx = self._ensure_context()

@@ -807,6 +807,45 @@ class O3DENativeContext:
 
 
 
+    def apply_task_lighting(self, descriptor: str) -> None:
+        """Apply IsaacLabEmpty sky / IBL / Sun from a JSON lighting descriptor."""
+        if self._state == ContextState.FAILED:
+            self._raise_failed()
+        if self._state in (ContextState.UNINITIALIZED, ContextState.CLOSING, ContextState.CLOSED) or not self.is_open():
+            raise RuntimeError("NativeHost is not open.")
+        native = self.native_module()
+        if not hasattr(native, "apply_task_lighting"):
+            self._fail("NativeHost has no apply_task_lighting; rebuild IsaacLabBridge.NativeHost")
+        try:
+            native.apply_task_lighting(str(descriptor))
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"apply_task_lighting failed: {type(exc).__name__}: {exc}")
+
+    def get_task_lighting(self) -> dict:
+        """Return live Global Sky / IBL / Sun readback."""
+        import json as _json
+
+        if self._state == ContextState.FAILED:
+            self._raise_failed()
+        if self._state in (ContextState.UNINITIALIZED, ContextState.CLOSING, ContextState.CLOSED) or not self.is_open():
+            raise RuntimeError("NativeHost is not open.")
+        native = self.native_module()
+        if not hasattr(native, "get_task_lighting"):
+            self._fail("NativeHost has no get_task_lighting; rebuild IsaacLabBridge.NativeHost")
+        try:
+            raw = native.get_task_lighting()
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"get_task_lighting failed: {type(exc).__name__}: {exc}")
+        if isinstance(raw, str):
+            data = _json.loads(raw)
+        elif isinstance(raw, dict):
+            data = raw
+        else:
+            self._fail(f"get_task_lighting returned unexpected type {type(raw).__name__}")
+        if not isinstance(data, dict) or not data:
+            self._fail("get_task_lighting returned empty JSON")
+        return data
+
     def upload_and_bind_mapped_material_texture(
         self,
         path: str,
