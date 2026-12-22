@@ -48,6 +48,8 @@ class NativeO3DEVisualizer(BaseVisualizer):
         self.last_tick: dict | None = None
         self.mapping_proof: list[dict] = []
         self.reused_mapped_scene_binding = False
+        self._sim = None
+        self._task_lighting = None
 
     def initialize(self, sim: SimulationContext, *, cameras: list) -> None:
         if self._is_initialized or self._is_closed:
@@ -61,6 +63,7 @@ class NativeO3DEVisualizer(BaseVisualizer):
             raise ValueError("select exactly one mapping source: native_auto_mapping, native_mapping_path, native_objects")
         try:
             super().initialize(sim, cameras=cameras)
+            self._sim = sim
             backend = self.cfg.backend
             # If a renderer (or earlier holder) already loaded the mapped scene,
             # reuse its binding. Do not call build_auto_objects() again: the
@@ -129,7 +132,7 @@ class NativeO3DEVisualizer(BaseVisualizer):
                     if hasattr(native, "apply_task_lighting"):
                         from isaaclab_o3de.native.task_lighting import apply_stage_lighting
 
-                        apply_stage_lighting(
+                        self._task_lighting = apply_stage_lighting(
                             sim.stage,
                             native,
                             ticks=30,
@@ -172,6 +175,7 @@ class NativeO3DEVisualizer(BaseVisualizer):
         # not submit a second pose batch or require last_applied_frame_id to
         # match a visualizer-local frame_id.
         renderer_owns_tick = self._context.tick_owner is ContextHolderKind.RENDERER
+        self._refresh_task_lighting_if_changed()
         if not renderer_owns_tick:
             frame = self._binding.snapshot(paths=selected)
             frame_id = self._frame_id
@@ -193,6 +197,23 @@ class NativeO3DEVisualizer(BaseVisualizer):
             if self.last_tick and "close_requested" in self.last_tick:
                 self._close_requested = bool(self.last_tick["close_requested"])
         self._sim_time += dt
+
+    def _refresh_task_lighting_if_changed(self) -> None:
+        """Re-read USD lights on visualizer steps; apply only when they changed."""
+        if self._sim is None or self._context is None:
+            return
+        native = self._context.native_module()
+        if native is None or not hasattr(native, "apply_task_lighting"):
+            return
+        from isaaclab_o3de.native.task_lighting import apply_stage_lighting_if_changed
+
+        self._task_lighting = apply_stage_lighting_if_changed(
+            self._sim.stage,
+            native,
+            previous=self._task_lighting,
+            ticks=30,
+            tick_fn=self._context.tick_if_idle,
+        )
 
     def is_running(self) -> bool:
         return bool(

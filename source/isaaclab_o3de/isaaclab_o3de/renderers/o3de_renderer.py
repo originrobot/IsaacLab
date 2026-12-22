@@ -2487,6 +2487,41 @@ class O3DERenderer(BaseRenderer):
                 lighting["plan"].get("sun_enabled"),
             )
 
+    def _refresh_task_lighting_if_changed(self) -> None:
+        """Re-read USD lights after reset/events; apply only when the fingerprint changed.
+
+        Reading a few DomeLight / DistantLight attributes is cheap compared with
+        swapping sky products, so this runs on reset and capture. Unchanged
+        fingerprints skip NativeHost apply and the asset-load tick pump.
+        """
+        if self._stage is None or self._context is None:
+            return
+        native = self._context.native_module() if hasattr(self._context, "native_module") else None
+        if native is None or not hasattr(native, "apply_task_lighting"):
+            return
+        from isaaclab_o3de.native.task_lighting import TaskLightingError, apply_stage_lighting_if_changed
+
+        try:
+            lighting = apply_stage_lighting_if_changed(
+                self._stage,
+                native,
+                previous=self._task_lighting,
+                ticks=30,
+                tick_fn=self._context.tick,
+            )
+        except TaskLightingError as exc:
+            self._fail(f"failed to refresh O3DE sky/lights from USD stage: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            self._fail(f"failed to refresh O3DE sky/lights from USD stage: {type(exc).__name__}: {exc}")
+        if lighting.get("applied"):
+            logger.info(
+                "O3DERenderer refreshed task lighting mode=%s skybox=%s sun_enabled=%s",
+                lighting["plan"].get("mode"),
+                lighting["plan"].get("skybox"),
+                lighting["plan"].get("sun_enabled"),
+            )
+        self._task_lighting = lighting
+
     def _wait_mapped_scene_ready(self, generation: int, *, tick_budget: int = 300) -> None:
         ctx = self._ensure_context()
         native = ctx.native_module() if hasattr(ctx, "native_module") else None
@@ -3057,6 +3092,7 @@ class O3DERenderer(BaseRenderer):
         data.completed_pin = None
         data.staging_by_kind.clear()
         data.device_staging_by_kind.clear()
+        self._refresh_task_lighting_if_changed()
         self._bind_capture_info(data, camera_data, data.pending_pin)
 
     def render(self, render_data: Any) -> None:
@@ -5842,6 +5878,7 @@ class O3DERenderer(BaseRenderer):
         # Close()/Create() or weakening the strictly-increasing invariant.
         if self._last_native_frame_id is not None:
             self._frame_id_offset = int(self._last_native_frame_id) + 1
+        self._refresh_task_lighting_if_changed()
 
     def cleanup(self, render_data: Any) -> None:
         if render_data is None or not isinstance(render_data, O3DERenderData):
