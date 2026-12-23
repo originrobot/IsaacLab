@@ -309,8 +309,10 @@ def test_kamino_dvi_cfg_forwards_its_fields():
 
     newton_cfg = solver_cfg.to_solver_config()
 
-    assert newton_cfg.dynamics_solver == "scc"
-    _assert_forwarded(newton_cfg.scc, _KAMINO_DVI_FIELD_VALUES)
+    # Pinned Newton 1.9 still names this solver DVI; newer Newton renamed it SCC.
+    assert newton_cfg.dynamics_solver in {"dvi", "scc"}
+    dvi_cfg = getattr(newton_cfg, newton_cfg.dynamics_solver)
+    _assert_forwarded(dvi_cfg, _KAMINO_DVI_FIELD_VALUES)
     _assert_forwarded(newton_cfg.dynamics, _KAMINO_DYNAMICS_FIELD_VALUES[:1])
 
 
