@@ -57,6 +57,22 @@ def cube_matches(triangles,size):
             if len(face)!=2 or len({tuple(v) for t in face for v in t})!=4:return False
     return True
 
+def sphere_matches(triangles,radius):
+    pts=np.asarray(triangles,dtype=np.float32).reshape(-1,3)
+    if not len(pts) or not np.isfinite(pts).all() or radius<=0:return False
+    dist=np.linalg.norm(pts,axis=1)
+    tol=max(1e-4,0.02*float(radius))
+    return abs(float(dist.max())-float(radius))<=tol and abs(float(dist.min())-float(radius))<=tol
+
+def capsule_matches(triangles,radius,height,axis):
+    pts=np.asarray(triangles,dtype=np.float32).reshape(-1,3)
+    if not len(pts) or not np.isfinite(pts).all() or radius<=0 or height<0:return False
+    axis_i={"X":0,"Y":1,"Z":2}.get(str(axis),"Z")
+    extents=np.max(np.abs(pts),axis=0)
+    expected=np.array([radius,radius,radius],dtype=np.float32);expected[axis_i]=np.float32(height/2+radius)
+    tol=np.maximum(1e-4,0.02*expected)
+    return bool(np.all(np.abs(extents-expected)<=tol))
+
 def usd_triangles(prim):
     from pxr import UsdGeom
     mesh=UsdGeom.Mesh(prim)
@@ -73,6 +89,22 @@ def visible_geometry(prim):
     if prim.GetTypeName() not in ("Mesh","Cube","Sphere","Capsule","Cylinder","Cone","Plane"):return False
     image=UsdGeom.Imageable(prim)
     return image.ComputeVisibility()!="invisible" and image.ComputePurpose() in ("default","render")
+
+def parse_newton_edge_body(path):
+    marker="_edge_body_"
+    if marker not in path:return None
+    curve,index=path.rsplit(marker,1)
+    if not curve or not index.isdecimal():return None
+    return curve,int(index)
+
+def cable_segment_triangles(radius,length,axis="Z"):
+    import trimesh
+    mesh=trimesh.creation.cylinder(radius=float(radius),height=float(length))
+    if axis=="X":mesh.apply_transform(trimesh.transformations.rotation_matrix(np.pi/2,[0,1,0]))
+    elif axis=="Y":mesh.apply_transform(trimesh.transformations.rotation_matrix(-np.pi/2,[1,0,0]))
+    # Catalog digests recover the kit's Z-up triangles (GLB export and import
+    # matrices are involutions), so keep the authored cylinder frame.
+    return np.asarray(mesh.vertices,dtype=np.float32)[mesh.faces]
 
 class AssetCatalog:
     def __init__(self,project):
@@ -128,11 +160,15 @@ class AssetCatalog:
     def composition_identities(self,prim):
         """Follow Pcp's actual namespace maps, including non-authoring reference nodes."""
         target=prim.GetPath();identities={str(target),*(str(s.path) for s in prim.GetPrimStack())};arcs=[]
+        # Shared instance prototypes keep one Pcp index whose mapToRoot is authored
+        # against the first composed instance. Later instance proxies must walk
+        # that representative composed path or source identities are dropped.
+        query=prim.GetPrimIndex().rootNode.path
         pending=[prim.GetPrimIndex().rootNode]
         while pending:
             node=pending.pop();pending.extend(reversed(node.children))
-            mapped=node.mapToRoot.MapTargetToSource(target)
-            if mapped.isEmpty or node.mapToRoot.MapSourceToTarget(mapped)!=target:continue
+            mapped=node.mapToRoot.MapTargetToSource(query)
+            if mapped.isEmpty or node.mapToRoot.MapSourceToTarget(mapped)!=query:continue
             layer=node.layerStack.identifier.rootLayer;record=dict(source_path=str(mapped),target_path=str(target),
                 arc_type=str(node.arcType),namespace_map=str(node.mapToRoot),source_layer=layer.identifier,roundtrip_verified=True)
             if layer.realPath:
@@ -155,8 +191,21 @@ class AssetCatalog:
         matched=[]
         for record in candidates.values():
             r=record|self.geometry(record)
-            valid=r["triangle_sha256"]==digest if kind=="Mesh" else cube_matches(r["triangles"],float(UsdGeom.Cube(prim).GetSizeAttr().Get())) if kind=="Cube" else False
+            if kind=="Mesh":valid=r["triangle_sha256"]==digest
+            elif kind=="Cube":valid=cube_matches(r["triangles"],float(UsdGeom.Cube(prim).GetSizeAttr().Get()))
+            elif kind=="Sphere":valid=r.get("implicit")=="Sphere" and sphere_matches(r["triangles"],float(UsdGeom.Sphere(prim).GetRadiusAttr().Get()))
+            elif kind=="Capsule":
+                cap=UsdGeom.Capsule(prim);axis=cap.GetAxisAttr().Get() or "Z"
+                valid=r.get("implicit")=="Capsule" and capsule_matches(r["triangles"],float(cap.GetRadiusAttr().Get()),float(cap.GetHeightAttr().Get()),axis)
+            else:valid=False
             if valid:matched.append(r)
+        if not matched and kind=="Mesh":
+            # Heterogeneous spawn can author a mesh whose digest was exported
+            # under another env identity. Keep the join exact on triangle digest.
+            for record in self.records:
+                try:r=record|self.geometry(record)
+                except MappingError:continue
+                if r["triangle_sha256"]==digest:matched.append(r)
         if not matched:raise MappingError(f"unmapped/unsupported geometry {prim.GetPath()} type={kind}; authored identities={sorted(identities)}; require exact existing export and cached product")
         equivalence={(r["export_hash"],r["material_signature"]) for r in matched}
         if len(equivalence)!=1:raise MappingError("ambiguous exported geometry/material identities: "+str(prim.GetPath()))
@@ -164,17 +213,78 @@ class AssetCatalog:
         if sha(r["glb"])!=r["glb_sha256"] or sha(self.project/"Cache/pc"/r["product"])!=r["product_sha256"]:raise MappingError("export/product changed during preflight/binding")
         return {k:v for k,v in r.items() if k not in ("triangles","material_signature")}|dict(geometry_verified=True,usd_path=str(prim.GetPath()),authored_identities=sorted(identities),composition_arcs=arcs)
 
+    def match_cable_segment(self,curve_prim,index):
+        from pxr import UsdGeom
+        curve=UsdGeom.BasisCurves(curve_prim)
+        points=list(curve.GetPointsAttr().Get() or [])
+        widths=list(curve.GetWidthsAttr().Get() or [])
+        if index<0 or index+1>=len(points) or not widths:raise MappingError("cable segment is outside authored BasisCurves: "+str(curve_prim.GetPath()))
+        p0,p1=points[index],points[index+1]
+        length=float(((p1[0]-p0[0])**2+(p1[1]-p0[1])**2+(p1[2]-p0[2])**2)**0.5)
+        width=float(widths[0] if len(widths)==1 else widths[min(index,len(widths)-1)])
+        radius=width/2.0
+        identities,_arcs=self.composition_identities(curve_prim)
+        unit=triangle_digest(cable_segment_triangles(1.0,1.0,"Z"))
+        exact=triangle_digest(cable_segment_triangles(radius,length,"Z"))
+        matched=[]
+        for record in self.records:
+            if record.get("implicit") not in (None,"Cylinder"):continue
+            try:r=record|self.geometry(record)
+            except MappingError:continue
+            if r["triangle_sha256"] in (exact,unit):
+                matched.append(r|dict(_cable_exact=r["triangle_sha256"]==exact))
+        if not matched:raise MappingError(f"unmapped/unsupported geometry {curve_prim.GetPath()} type=BasisCurves segment={index}; require exact existing export and cached product")
+        exact_hits=[r for r in matched if r["_cable_exact"]]
+        pool=exact_hits or matched
+        equivalence={(r["export_hash"],r["material_signature"]) for r in pool}
+        if len(equivalence)!=1:raise MappingError("ambiguous exported cable geometry/material identities: "+str(curve_prim.GetPath()))
+        r=sorted(pool,key=lambda x:(x["product"],x["manifest"]))[0]
+        if sha(r["glb"])!=r["glb_sha256"] or sha(self.project/"Cache/pc"/r["product"])!=r["product_sha256"]:raise MappingError("export/product changed during preflight/binding")
+        scale=[1.0,1.0,1.0] if r["_cable_exact"] else [radius,radius,length]
+        return {k:v for k,v in r.items() if k not in ("triangles","material_signature","_cable_exact")}|dict(geometry_verified=True,usd_path=str(curve_prim.GetPath()),authored_identities=sorted(identities),composition_arcs=[],cable_segment=index,cable_scale=scale)
+
 def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
     from pxr import Usd,UsdGeom
-    from isaaclab_o3de.visualizers.clone_source_visuals import resolve_published_body_source,decompose
+    from isaaclab_o3de.visualizers.clone_source_visuals import SourceResolutionError,resolve_published_body_source,decompose
     if plan is None or len(plan.topology.world_prototype_layout)!=env_count:raise MappingError("official clone plan/world count required")
     paths=list(provider.backend.transform_paths)
     if not paths or len(paths)!=len(set(paths)):raise MappingError("nonempty unique provider layout required")
-    resolutions={p:resolve_published_body_source(plan,p) for p in paths}
+    resolutions={}
+    for p in paths:
+        try:resolutions[p]=resolve_published_body_source(plan,p)
+        except SourceResolutionError:
+            # Physics-only publications such as Pour SpillFloor are absent from
+            # both the clone plan and the authored USD stage. Keep fail-closed
+            # when a USD prim exists but was never entered into the clone plan.
+            if stage.GetPrimAtPath(p):raise
+            continue
     sources={r.source_path for r in resolutions.values()};catalog=catalog or AssetCatalog(project);cache=UsdGeom.XformCache();bound={};objects=[];proof=[];mapping_by_manifest={}
     for path,r in resolutions.items():
         body=stage.GetPrimAtPath(r.source_path)
-        if not body:raise MappingError("missing official authored body: "+r.source_path)
+        if not body:
+            parsed=parse_newton_edge_body(r.source_path)
+            curve=stage.GetPrimAtPath(parsed[0]) if parsed else None
+            if not parsed or not curve or curve.GetTypeName()!="BasisCurves":
+                raise MappingError("missing official authored body: "+r.source_path)
+            if r.source_path not in bound:
+                match=catalog.match_cable_segment(curve,parsed[1])
+                local=[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]
+                visual=dict(product=match["product"],**decompose(local))
+                if match.get("cable_scale"):visual["scale"]=list(match["cable_scale"])
+                mapping=mapping_by_manifest.get(match["manifest"])
+                if mapping is None:
+                    from isaaclab_o3de.scene_import.native_material_payload import load_robot_mapping
+                    mapping=load_robot_mapping(match["manifest"]);mapping_by_manifest[match["manifest"]]=mapping
+                from isaaclab_o3de.scene_import.native_material_payload import require_aligned_materials
+                identities=set(match.get("authored_identities") or ())
+                identities.update({match.get("export_source"),match.get("usd_path"),str(curve.GetPath())})
+                materials=require_aligned_materials(mapping,identities,context="build_auto_objects "+str(curve.GetPath()))
+                if materials:visual["materials"]=materials
+                bound[r.source_path]=([visual],[match|dict(local_rows=local)])
+            cached=bound[r.source_path]
+            visuals,evidence=cached
+            objects.append(dict(path=path,visuals=visuals));proof.append(dict(path=path,source_path=r.source_path,source_root=r.source_root,env_id=r.env_id,visuals=evidence))
+            continue
         if r.source_path not in bound:
             visuals=[];evidence=[]
             for prim in Usd.PrimRange(body,Usd.TraverseInstanceProxies()):
