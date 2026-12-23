@@ -21,7 +21,7 @@ def triangle_digest(triangles):
 
 def glb_triangles(path):
     b=path.read_bytes()
-    if len(b)>64*1024*1024 or b[:4]!=b"glTF" or struct.unpack_from("<I",b,4)[0]!=2:raise MappingError("unsupported GLB: "+str(path))
+    if len(b)>128*1024*1024 or b[:4]!=b"glTF" or struct.unpack_from("<I",b,4)[0]!=2:raise MappingError("unsupported GLB: "+str(path))
     pos=12;doc=None;binary=None
     while pos<len(b):
         n,kind=struct.unpack_from("<II",b,pos);payload=b[pos+8:pos+8+n];pos+=8+n
@@ -70,6 +70,15 @@ def capsule_matches(triangles,radius,height,axis):
     axis_i={"X":0,"Y":1,"Z":2}.get(str(axis),"Z")
     extents=np.max(np.abs(pts),axis=0)
     expected=np.array([radius,radius,radius],dtype=np.float32);expected[axis_i]=np.float32(height/2+radius)
+    tol=np.maximum(1e-4,0.02*expected)
+    return bool(np.all(np.abs(extents-expected)<=tol))
+
+def cylinder_matches(triangles,radius,height,axis):
+    pts=np.asarray(triangles,dtype=np.float32).reshape(-1,3)
+    if not len(pts) or not np.isfinite(pts).all() or radius<=0 or height<=0:return False
+    axis_i={"X":0,"Y":1,"Z":2}.get(str(axis),"Z")
+    extents=np.max(np.abs(pts),axis=0)
+    expected=np.array([radius,radius,radius],dtype=np.float32);expected[axis_i]=np.float32(height/2)
     tol=np.maximum(1e-4,0.02*expected)
     return bool(np.all(np.abs(extents-expected)<=tol))
 
@@ -197,6 +206,9 @@ class AssetCatalog:
             elif kind=="Capsule":
                 cap=UsdGeom.Capsule(prim);axis=cap.GetAxisAttr().Get() or "Z"
                 valid=r.get("implicit")=="Capsule" and capsule_matches(r["triangles"],float(cap.GetRadiusAttr().Get()),float(cap.GetHeightAttr().Get()),axis)
+            elif kind=="Cylinder":
+                cyl=UsdGeom.Cylinder(prim);axis=cyl.GetAxisAttr().Get() or "Z"
+                valid=r.get("implicit")=="Cylinder" and cylinder_matches(r["triangles"],float(cyl.GetRadiusAttr().Get()),float(cyl.GetHeightAttr().Get()),axis)
             else:valid=False
             if valid:matched.append(r)
         if not matched and kind=="Mesh":
