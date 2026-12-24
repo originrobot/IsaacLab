@@ -4,7 +4,39 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import sys
 import numpy as np
+
+# Gym task IDs whose generated terrain was exported into mappings_v2.7.
+# Correspondence is the existing per-scene mapping file, not a live remesh.
+GENERATED_TERRAIN_PATH = "/World/ground/terrain/mesh"
+GENERATED_TERRAIN_TASK_SCENES = {
+    "Isaac-Velocity-Rough-AnymalD": "rough_anymal",
+    "Isaac-Velocity-Rough-Cassie": "rough_cassie",
+    "Isaac-Velocity-Rough-G1": "rough_g1",
+    "Isaac-Velocity-Rough-G1-Depth-Student": "rough_g1",
+    "Isaac-Velocity-Rough-H1": "rough_h1",
+    "Isaac-Velocity-Rough-H2": "rough_h2",
+    "Isaac-Velocity-Rough-UnitreeGo2": "rough_go2",
+    "IsaacContrib-Velocity-Flat-Spot": "flat_spot",
+    "IsaacContrib-Velocity-Rough-AnymalB": "rough_anymal_b",
+    "IsaacContrib-Velocity-Rough-AnymalC": "rough_anymal_c",
+    "IsaacContrib-Velocity-Rough-Asimov1": "rough_asimov1",
+    "IsaacContrib-Velocity-Rough-Digit": "rough_digit",
+    "IsaacContrib-Velocity-Rough-MicroDuck": "rough_microduck",
+    "IsaacContrib-Velocity-Rough-UnitreeA1": "rough_a1",
+    "IsaacContrib-Velocity-Rough-UnitreeGo1": "rough_go1",
+}
+
+
+def argv_task(argv=None):
+    argv = sys.argv if argv is None else argv
+    if "--task" not in argv:
+        return None
+    index = argv.index("--task")
+    if index + 1 >= len(argv) or str(argv[index + 1]).startswith("-"):
+        return None
+    return argv[index + 1]
 
 class MappingError(ValueError):
     pass
@@ -163,8 +195,9 @@ def cable_segment_triangles(radius,length,axis="Z"):
     return np.asarray(mesh.vertices,dtype=np.float32)[mesh.faces]
 
 class AssetCatalog:
-    def __init__(self,project):
+    def __init__(self,project,task=None):
         self.project=Path(project).resolve();self.by_source={};self.records=[];self._geometry={};self._source_layers={}
+        self.task=task if task is not None else argv_task()
         for file in sorted((self.project/"mappings_v2.7").glob("*.json")):
             m=json.loads(file.read_text(encoding="utf-8-sig"))
             if m.get("mapping_version")!=2 or m.get("units")!="meters" or m.get("quat_order")!="xyzw" or m.get("gltf_axis_conversion")!="zup_to_gltf_negx_z_y__o3de_net_identity":continue
@@ -285,7 +318,10 @@ class AssetCatalog:
                 try:r=record|self.geometry(record)
                 except MappingError:continue
                 if r["triangle_sha256"]==digest:matched.append(r)
-        if not matched:raise MappingError(f"unmapped/unsupported geometry {prim.GetPath()} type={kind}; authored identities={sorted(identities)}; require exact existing export and cached product")
+        if not matched:
+            fallback=self.match_generated_terrain_export(prim,identities,arcs)
+            if fallback is not None:return fallback
+            raise MappingError(f"unmapped/unsupported geometry {prim.GetPath()} type={kind}; authored identities={sorted(identities)}; require exact existing export and cached product")
         equivalence={(r["export_hash"],r["material_signature"]) for r in matched}
         if len(equivalence)!=1 and kind=="Mesh":
             # Same triangle digest can still be different GroundPlane exports
@@ -300,6 +336,26 @@ class AssetCatalog:
         r=sorted(matched,key=lambda x:(x["product"],x["manifest"]))[0]
         if sha(r["glb"])!=r["glb_sha256"] or sha(self.project/"Cache/pc"/r["product"])!=r["product_sha256"]:raise MappingError("export/product changed during preflight/binding")
         return {k:v for k,v in r.items() if k not in ("triangles","material_signature","uv_set")}|dict(geometry_verified=True,usd_path=str(prim.GetPath()),authored_identities=sorted(identities),composition_arcs=arcs)
+
+    def match_generated_terrain_export(self,prim,identities,arcs):
+        """Bind this task's existing O3DE terrain when live generated mesh is not an exact export."""
+        if str(prim.GetPath())!=GENERATED_TERRAIN_PATH:return None
+        task=self.task or argv_task()
+        if not task:return None
+        scene=GENERATED_TERRAIN_TASK_SCENES.get(task)
+        mapping=self.project/"mappings_v2.7"/f"{scene}.json" if scene else None
+        if not scene or mapping is None or not mapping.is_file():
+            raise MappingError(f"missing existing O3DE terrain export for task {task}: no mapping file for {GENERATED_TERRAIN_PATH}")
+        hits=[record for record in self.records if Path(record["manifest"]).resolve()==mapping.resolve() and record["export_source"]==GENERATED_TERRAIN_PATH]
+        if not hits:
+            raise MappingError(f"missing existing O3DE terrain export for task {task}: {mapping.name} has no cached product for {GENERATED_TERRAIN_PATH}")
+        record=sorted(hits,key=lambda item:(item["product"],item["manifest"]))[0]
+        bound=record|self.geometry(record)
+        if sha(bound["glb"])!=bound["glb_sha256"] or sha(self.project/"Cache/pc"/bound["product"])!=bound["product_sha256"]:
+            raise MappingError("export/product changed during preflight/binding")
+        return {k:v for k,v in bound.items() if k not in ("triangles","material_signature","uv_set")}|dict(
+            geometry_verified=True,usd_path=str(prim.GetPath()),authored_identities=sorted(identities),
+            composition_arcs=arcs,generated_terrain_export=True)
 
     def match_cable_segment(self,curve_prim,index):
         from pxr import UsdGeom

@@ -221,3 +221,104 @@ def test_catalog_rejects_generated_terrain_when_live_point_count_differs():
         catalog.match(mesh.GetPrim())
     elapsed = time.perf_counter() - started
     assert elapsed < 5.0, f"mismatched generated terrain hashed large exports: {elapsed:.2f}s"
+
+
+GENERATED_TERRAIN = "/World/ground/terrain/mesh"
+
+
+def _dummy_generated_terrain(stage):
+    from pxr import UsdGeom
+
+    stage.DefinePrim("/World/ground", "Xform")
+    stage.DefinePrim("/World/ground/terrain", "Xform")
+    mesh = UsdGeom.Mesh.Define(stage, GENERATED_TERRAIN)
+    mesh.GetPointsAttr().Set([(0, 0, 0), (1, 0, 0.1), (0, 1, -0.1), (1, 1, 0.2), (0.5, 0.5, 0.3)])
+    mesh.GetFaceVertexCountsAttr().Set([3, 3, 3])
+    mesh.GetFaceVertexIndicesAttr().Set([0, 1, 2, 1, 3, 2, 1, 4, 3])
+    return mesh.GetPrim()
+
+
+def _terrain_record(catalog, product_token: str):
+    hits = [
+        record
+        for record in catalog.records
+        if record["export_source"] == GENERATED_TERRAIN and product_token in record["product"]
+    ]
+    assert hits, f"missing existing generated-terrain export containing {product_token}"
+    return hits[0]
+
+
+def _mesh_from_export_triangles(stage, triangles):
+    """Rebuild a generated-terrain prim from exported triangles.
+
+    GLB unique-vertex counts can differ from the mapping ``src_points``, so the
+    reconstructed mesh keeps one vertex per triangle corner. Catalog matching
+    already treats that duplicated layout as an exact digest join.
+    """
+    from pxr import UsdGeom
+
+    points = [tuple(float(x) for x in vertex) for vertex in triangles.reshape(-1, 3)]
+    mesh = UsdGeom.Mesh.Define(stage, GENERATED_TERRAIN)
+    mesh.GetPointsAttr().Set(points)
+    mesh.GetFaceVertexCountsAttr().Set([3] * len(triangles))
+    mesh.GetFaceVertexIndicesAttr().Set(list(range(len(points))))
+    return mesh.GetPrim()
+
+
+def test_generated_terrain_binds_task_o3de_export_when_exact_match_fails():
+    """Unseeded generated terrain must bind that task's existing O3DE export."""
+    from pxr import Usd
+    from isaaclab_o3de.native import asset_catalog as cat
+    from isaaclab_o3de.native.train_native import parse_args, resolve_paths
+
+    catalog = cat.AssetCatalog(resolve_paths(parse_args([])).project)
+    catalog.task = "Isaac-Velocity-Rough-H1"
+    stage = Usd.Stage.CreateInMemory()
+    prim = _dummy_generated_terrain(stage)
+    matched = catalog.match(prim)
+    assert matched["geometry_verified"] is True
+    assert "rough_h1/" in matched["product"]
+    assert "ebc5cd05091f638d" in matched["product"]
+    assert "rough_go2/" not in matched["product"]
+    assert Path(matched["manifest"]).name == "rough_h1.json"
+
+
+def test_generated_terrain_exact_match_is_kept_when_live_mesh_matches_export():
+    """When the live generated terrain already matches an export, keep the exact join."""
+    from pxr import Usd
+    from isaaclab_o3de.native import asset_catalog as cat
+    from isaaclab_o3de.native.train_native import parse_args, resolve_paths
+
+    catalog = cat.AssetCatalog(resolve_paths(parse_args([])).project)
+    # A task fallback would bind rough_h1; exact identity must still win.
+    catalog.task = "Isaac-Velocity-Rough-H1"
+    catalog.records = [
+        record
+        for record in catalog.records
+        if record["export_source"] == GENERATED_TERRAIN
+        and ("rough_g1/meshes/896dfdd6287bf7a6" in record["product"] or "rough_h1/meshes/ebc5cd05091f638d" in record["product"])
+    ]
+    catalog.by_source = {GENERATED_TERRAIN: list(catalog.records)}
+    record = _terrain_record(catalog, "rough_g1/meshes/896dfdd6287bf7a6")
+    stage = Usd.Stage.CreateInMemory()
+    stage.DefinePrim("/World/ground", "Xform")
+    stage.DefinePrim("/World/ground/terrain", "Xform")
+    prim = _mesh_from_export_triangles(stage, catalog.geometry(record)["triangles"])
+    matched = catalog.match(prim)
+    assert matched["geometry_verified"] is True
+    assert "896dfdd6287bf7a6" in matched["product"]
+    assert "rough_h1/" not in matched["product"]
+
+
+def test_generated_terrain_fails_when_task_has_no_own_o3de_export():
+    """A generated terrain must not borrow another task's O3DE export."""
+    from pxr import Usd
+    from isaaclab_o3de.native import asset_catalog as cat
+    from isaaclab_o3de.native.train_native import parse_args, resolve_paths
+
+    catalog = cat.AssetCatalog(resolve_paths(parse_args([])).project)
+    catalog.task = "Isaac-Velocity-Flat-H1"
+    stage = Usd.Stage.CreateInMemory()
+    prim = _dummy_generated_terrain(stage)
+    with pytest.raises(cat.MappingError, match="missing existing O3DE terrain export"):
+        catalog.match(prim)
