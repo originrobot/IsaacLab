@@ -13,10 +13,14 @@ Brightness conversion (not compared with Isaac Lab renders on this machine):
   untextured light is baked into the uniform EXR, so it is not multiplied into
   exposure a second time. Textured dome color scales the HDR, so its Rec. 709
   luminance is multiplied into the effective intensity.
-* Dome / IBL exposure in EV is ``log2(effective / 750)``. The 750 reference is
+* Dome / sky exposure in EV is ``log2(effective / 750)``. The 750 reference is
   Isaac-Lift-Franka's kloofendal DomeLight intensity, which stays at EV 0 so
   that previously accepted sky photo keeps the same exposure. Other dome
   intensities, including Reach 2500, change EV and therefore change brightness.
+* Untextured DomeLight keeps that sky EV so the uniform background stays aligned
+  with OVRTX. IBL EV is 0.10 lower than sky EV, which restores subject contrast
+  on washed Direct scenes without darkening the sky. Textured domes keep sky
+  and IBL EV equal.
 * Directional effective intensity maps to Sun intensity by ``effective / 2000``.
   Cartpole 2000 / exposure 0 stays at Sun 1.0, matching the previous accepted
   Cartpole readback. Atom converts the DirectionalLight intensity mode to Lux
@@ -55,13 +59,17 @@ KLOOFENDAL_SPECULAR = "assets/lightingpresets/kloofendal_43d_clear_puresky_4k_ib
 DIRECTIONAL_INTENSITY_SCALE = 2000.0
 # Isaac-Lift-Franka kloofendal DomeLight intensity; keeps that task at EV 0.
 DOME_REFERENCE_INTENSITY = 750.0
+# Untextured DomeLight: keep sky EV, lower only IBL so subjects are not washed
+# into the already-aligned uniform background.
+UNTEXTURED_IBL_EXPOSURE_BIAS = 0.10
 
 BRIGHTNESS_NOTE = (
-    "USD effective intensity is intensity * 2^exposure. Dome/IBL EV is "
+    "USD effective intensity is intensity * 2^exposure. Dome/sky EV is "
     "log2(effective/750) with Lift kloofendal 750 as EV 0. Untextured dome "
-    "color stays in the baked EXR. Directional Sun intensity is effective/2000 "
-    "so Cartpole 2000 stays 1.0. Brightness conversion has been applied, but "
-    "has not been compared with Isaac Lab renders."
+    "color stays in the baked EXR. Untextured IBL EV is sky EV minus 0.10. "
+    "Directional Sun intensity is effective/2000 so Cartpole 2000 stays 1.0. "
+    "Brightness conversion has been applied, but has not been compared with "
+    "Isaac Lab renders."
 )
 
 UNIFORM_COLOR_KEYS = {
@@ -364,7 +372,10 @@ def plan_o3de_lighting(lights: list[dict[str, Any]]) -> dict[str, Any]:
             textured=textured,
         )
         plan["sky_exposure"] = ev
-        plan["ibl_exposure"] = ev
+        if textured:
+            plan["ibl_exposure"] = ev
+        else:
+            plan["ibl_exposure"] = ev - UNTEXTURED_IBL_EXPOSURE_BIAS
 
     if directional is not None:
         direction = directional.get("world_direction") or (0.0, 0.0, -1.0)
