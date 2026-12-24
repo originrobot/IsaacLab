@@ -451,8 +451,44 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
             if materials:visual["materials"]=materials
             objects.append(dict(path=path,visuals=[visual]))
             proof.append(dict(path=path,source_path=path,source_root=root_path,env_id=None,visuals=[match|dict(local_rows=[[float(x) for x in row] for row in cache.GetLocalToWorldTransform(prim)])]))
+    # Other authored visibles that Newton never publishes, such as a static
+    # work table, are spawn-once owners. Skip meshes already bound to a
+    # published body; NativeHost keeps identity and the visual carries the
+    # prim world transform.
+    mapped_usd=set()
+    for item in proof:
+        for ev in item.get("visuals") or []:
+            usd_path=ev.get("usd_path")
+            if usd_path:mapped_usd.add(usd_path)
+    object_paths_now={x["path"] for x in objects}
+    for prim in Usd.PrimRange(stage.GetPseudoRoot(),Usd.TraverseInstanceProxies()):
+        if not visible_geometry(prim):continue
+        path=str(prim.GetPath())
+        if path in object_paths_now or path in mapped_usd or path in published:continue
+        owner=prim;owned=False
+        while owner:
+            if str(owner.GetPath()) in sources:
+                owned=True
+                break
+            owner=owner.GetParent()
+        if owned:continue
+        match=catalog.match(prim)
+        visual=dict(product=match["product"],**decompose(cache.GetLocalToWorldTransform(prim)))
+        mapping=mapping_by_manifest.get(match["manifest"])
+        if mapping is None:
+            from isaaclab_o3de.scene_import.native_material_payload import load_robot_mapping
+            mapping=load_robot_mapping(match["manifest"]);mapping_by_manifest[match["manifest"]]=mapping
+        from isaaclab_o3de.scene_import.native_material_payload import require_aligned_materials
+        identities=set(match.get("authored_identities") or ())
+        identities.update({match.get("export_source"),match.get("usd_path"),path})
+        materials=require_aligned_materials(mapping,identities,context="build_auto_objects "+path)
+        if materials:visual["materials"]=materials
+        objects.append(dict(path=path,visuals=[visual]))
+        proof.append(dict(path=path,source_path=path,source_root=path,env_id=None,visuals=[match|dict(local_rows=[[float(x) for x in row] for row in cache.GetLocalToWorldTransform(prim)])]))
+        object_paths_now.add(path)
+        mapped_usd.add(path)
     object_paths={x["path"] for x in objects}
-    static_paths={p for p in object_paths if is_static_scene_path(p)}
+    static_paths={p for p in object_paths if p not in published}
     if not object_paths or not (object_paths-static_paths).issubset(set(paths)):
         raise MappingError("incomplete provider mapping")
     from isaaclab_o3de.renderers.visual_material_writer import build_visual_material_atom_targets

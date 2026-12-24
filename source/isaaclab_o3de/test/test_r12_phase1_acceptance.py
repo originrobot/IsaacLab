@@ -636,7 +636,17 @@ def test_visualizer_only_still_builds_auto_objects_when_no_scene_is_bound() -> N
             self.scene_descriptor = descriptor
             self.paths = ["/cartpole/cart"]
 
+        def snapshot(self, paths=None):
+            ids = np.array([1], dtype=np.int64)
+            positions = np.array([[0.0, 0.0, 0.5]], dtype=np.float32)
+            quaternions = np.array([[0.0, 0.0, 0.0, 1.0]], dtype=np.float32)
+            return SimpleNamespace(ids=ids, positions=positions, quaternions=quaternions)
+
     class _Module:
+        def __init__(self) -> None:
+            self.frame = -1
+            self.count = 0
+
         def is_open(self) -> bool:
             return True
 
@@ -654,6 +664,17 @@ def test_visualizer_only_still_builds_auto_objects_when_no_scene_is_bound() -> N
 
         def remote_console(self, disable: bool):
             return json.dumps({"after_enabled": False, "after_started": False})
+
+        def update_transforms(self, frame_id, ids, positions, quaternions):
+            self.frame = int(frame_id)
+            self.count = len(ids)
+            return {"frame_id": int(frame_id), "accepted_count": len(ids)}
+
+        def tick(self):
+            return None
+
+        def last_tick_receipt(self):
+            return {"last_applied_frame_id": self.frame, "applied_count": self.count, "close_requested": False}
 
     class _Lease:
         def __init__(self, ctx: O3DENativeContext) -> None:

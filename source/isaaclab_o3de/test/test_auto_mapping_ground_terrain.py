@@ -131,17 +131,19 @@ def test_native_scene_binding_accepts_unpublished_static_ground():
     assert list(mixed.paths) == [TORSO]
     only_ground = binding.snapshot(paths=[GROUND])
     assert list(only_ground.paths) == []
-    with pytest.raises(ValueError, match="not published"):
-        NativeSceneBinding(
-            provider,
-            objects
-            + [
-                {
-                    "path": "/World/not_a_static_ground",
-                    "visuals": [{"product": "assets/usdrouteb/ant/meshes/311a5f9478b2c1a7.glb.azmodel"}],
-                }
-            ],
-        )
+    unpublished = NativeSceneBinding(
+        provider,
+        objects
+        + [
+            {
+                "path": "/World/not_a_static_ground",
+                "visuals": [{"product": "assets/usdrouteb/ant/meshes/311a5f9478b2c1a7.glb.azmodel"}],
+            }
+        ],
+    )
+    assert "/World/not_a_static_ground" in unpublished.paths
+    skipped = unpublished.snapshot()
+    assert "/World/not_a_static_ground" not in skipped.paths
 
 
 def test_build_auto_objects_includes_static_ground_plane():

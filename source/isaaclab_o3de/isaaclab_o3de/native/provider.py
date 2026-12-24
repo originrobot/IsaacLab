@@ -47,6 +47,16 @@ def is_static_scene_path(path: str) -> bool:
     return any(path == root or path.startswith(root + "/") for root in _STATIC_SCENE_ROOTS)
 
 
+def is_spawn_once_scene_path(path: str, published: set[str] | tuple[str, ...] | list[str]) -> bool:
+    """True for unpublished visual owners that NativeHost keeps at the spawn pose.
+
+    Ground/terrain remain the historical subset. Other authored visibles that
+    Newton never publishes (for example a static work table) use the same
+    spawn-once contract: they have no provider transform row.
+    """
+    return bool(path) and path not in set(published)
+
+
 def _visual(value: dict) -> dict:
     if not isinstance(value, dict) or value.keys() - {"product", "position", "quaternion", "scale", "materials"}:
         raise ValueError("visual must contain only product, local transform fields, and optional materials")
@@ -96,7 +106,9 @@ class NativeSceneBinding:
             if not isinstance(obj, dict) or obj.keys() - {"path", "visuals"}:
                 raise ValueError("object must contain only path and visuals")
             path = obj.get("path")
-            if not isinstance(path, str) or (path not in self._layout and not is_static_scene_path(path)):
+            if not isinstance(path, str) or (
+                path not in self._layout and not is_spawn_once_scene_path(path, self._layout)
+            ):
                 raise ValueError(f"object path is not published: {path!r}")
             if path in entries:
                 raise ValueError(f"duplicate object path: {path}")

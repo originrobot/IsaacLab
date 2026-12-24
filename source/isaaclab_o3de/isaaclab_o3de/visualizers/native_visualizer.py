@@ -139,6 +139,12 @@ class NativeO3DEVisualizer(BaseVisualizer):
                             tick_fn=self._context.tick_if_idle,
                         )
                     self._is_initialized = True
+                    # Link-local limb/finger meshes spawn at identity. Publish the
+                    # current provider frame now so the first viewport/offscreen
+                    # image is assembled even if the caller never reaches step().
+                    # The renderer remains the unique pose submitter when it owns tick.
+                    if self._context.tick_owner is not ContextHolderKind.RENDERER:
+                        self._submit_visible_poses()
                     return
                 # Viewport holder always pumps through tick_if_idle (renderer is unique tick_owner).
                 self._context.tick_if_idle()
@@ -177,19 +183,7 @@ class NativeO3DEVisualizer(BaseVisualizer):
         renderer_owns_tick = self._context.tick_owner is ContextHolderKind.RENDERER
         self._refresh_task_lighting_if_changed()
         if not renderer_owns_tick:
-            frame = self._binding.snapshot(paths=selected)
-            frame_id = self._frame_id
-            # NativeSceneBinding.snapshot already returns C-contiguous id / pose buffers.
-            self.last_submit = self._context.update_transforms(
-                frame_id, frame.ids, frame.positions, frame.quaternions
-            )
-            self._frame_id += 1
-            ticked = self._context.tick_if_idle()
-            self.last_tick = self._context.native_module().last_tick_receipt()
-            self._close_requested = bool(self.last_tick["close_requested"])
-            if ticked:
-                if self.last_tick["last_applied_frame_id"] != frame_id or self.last_tick["applied_count"] != len(frame.ids):
-                    raise RuntimeError("native tick did not apply the accepted provider frame")
+            self._submit_visible_poses(paths=selected)
         else:
             ticked = self._context.tick_if_idle()
             native = self._context.native_module()
@@ -197,6 +191,24 @@ class NativeO3DEVisualizer(BaseVisualizer):
             if self.last_tick and "close_requested" in self.last_tick:
                 self._close_requested = bool(self.last_tick["close_requested"])
         self._sim_time += dt
+
+    def _submit_visible_poses(self, paths: list[str] | None = None) -> None:
+        """Submit the current provider poses for visible mapped owners and tick."""
+        assert self._context is not None and self._binding is not None
+        selected = self._visible_paths if paths is None else paths
+        frame = self._binding.snapshot(paths=selected)
+        frame_id = self._frame_id
+        # NativeSceneBinding.snapshot already returns C-contiguous id / pose buffers.
+        self.last_submit = self._context.update_transforms(
+            frame_id, frame.ids, frame.positions, frame.quaternions
+        )
+        self._frame_id += 1
+        ticked = self._context.tick_if_idle()
+        self.last_tick = self._context.native_module().last_tick_receipt()
+        self._close_requested = bool(self.last_tick["close_requested"])
+        if ticked:
+            if self.last_tick["last_applied_frame_id"] != frame_id or self.last_tick["applied_count"] != len(frame.ids):
+                raise RuntimeError("native tick did not apply the accepted provider frame")
 
     def _refresh_task_lighting_if_changed(self) -> None:
         """Re-read USD lights on visualizer steps; apply only when they changed."""
