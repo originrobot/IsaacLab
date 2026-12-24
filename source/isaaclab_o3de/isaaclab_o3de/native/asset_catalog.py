@@ -47,6 +47,32 @@ def glb_triangles(path):
         triangles.append(points[indices].reshape(-1,3,3))
     return np.concatenate(triangles),doc
 
+def glb_uv_set(path,doc=None,binary=None):
+    if doc is None or binary is None:
+        b=Path(path).read_bytes()
+        if len(b)>128*1024*1024 or b[:4]!=b"glTF" or struct.unpack_from("<I",b,4)[0]!=2:raise MappingError("unsupported GLB: "+str(path))
+        pos=12;doc=None;binary=None
+        while pos<len(b):
+            n,kind=struct.unpack_from("<II",b,pos);payload=b[pos+8:pos+8+n];pos+=8+n
+            if kind==0x4e4f534a:doc=json.loads(payload)
+            elif kind==0x004e4942:binary=payload
+        if doc is None or binary is None or len(doc["meshes"])!=1:raise MappingError("only single-mesh local GLB exports are supported")
+    def accessor(i):
+        a=doc["accessors"][i];v=doc["bufferViews"][a["bufferView"]]
+        if a.get("sparse") or v.get("buffer",0)!=0:raise MappingError("unsupported sparse/external GLB accessor")
+        dtype={5121:"u1",5123:"<u2",5125:"<u4",5126:"<f4"}[a["componentType"]]
+        width={"SCALAR":1,"VEC2":2,"VEC3":3}[a["type"]];item=np.dtype(dtype).itemsize
+        return np.ndarray((a["count"],width),dtype=dtype,buffer=binary,
+            offset=v.get("byteOffset",0)+a.get("byteOffset",0),strides=(v.get("byteStride",width*item),item)).copy()
+    uv_corners=[]
+    for primitive in doc["meshes"][0]["primitives"]:
+        if "TEXCOORD_0" not in primitive.get("attributes",{}):continue
+        indices=accessor(primitive["indices"]).ravel() if "indices" in primitive else np.arange(doc["accessors"][primitive["attributes"]["TEXCOORD_0"]]["count"])
+        uv_corners.append(accessor(primitive["attributes"]["TEXCOORD_0"])[indices])
+    if not uv_corners:return None
+    uv=np.concatenate(uv_corners).astype(np.float32)
+    return frozenset((round(float(u),5),round(float(v),5)) for u,v in uv)
+
 def cube_matches(triangles,size):
     a=np.asarray(triangles,dtype=np.float32).reshape(-1,3,3);half=np.float32(size/2)
     if a.shape!=(12,3,3) or not np.all(np.isin(a,[-half,half])):return False
@@ -81,6 +107,27 @@ def cylinder_matches(triangles,radius,height,axis):
     expected=np.array([radius,radius,radius],dtype=np.float32);expected[axis_i]=np.float32(height/2)
     tol=np.maximum(1e-4,0.02*expected)
     return bool(np.all(np.abs(extents-expected)<=tol))
+
+def usd_uv_set_gltf(prim):
+    """USD st corners converted to the glTF V convention used by existing GLB exports."""
+    from pxr import UsdGeom
+    pv=UsdGeom.PrimvarsAPI(prim).GetPrimvar("st")
+    if not pv or not pv.HasValue():return None
+    values=list(pv.Get() or [])
+    if not values:return None
+    indices=list(pv.GetIndices() or [])
+    interpolation=str(pv.GetInterpolation() or "")
+    corners=[]
+    if interpolation=="faceVarying":
+        corners=[values[i] for i in indices] if indices else values
+    elif interpolation in ("vertex","varying"):
+        mesh=UsdGeom.Mesh(prim)
+        face_indices=list(mesh.GetFaceVertexIndicesAttr().Get() or [])
+        source=[values[i] for i in indices] if indices else values
+        corners=[source[i] for i in face_indices]
+    else:
+        corners=values
+    return frozenset((round(float(uv[0]),5),round(1.0-float(uv[1]),5)) for uv in corners)
 
 def usd_triangles(prim):
     from pxr import UsdGeom
@@ -144,7 +191,7 @@ class AssetCatalog:
             triangles,doc=glb_triangles(glb)
             self._geometry[glb]=dict(triangles=triangles,triangle_sha256=triangle_digest(triangles),
                 material_signature=json.dumps(doc.get("materials",[]),sort_keys=True),glb_sha256=sha(glb),
-                product_sha256=sha(self.project/"Cache/pc"/record["product"]))
+                product_sha256=sha(self.project/"Cache/pc"/record["product"]),uv_set=glb_uv_set(glb,doc))
         return self._geometry[glb]
 
     def preview_cube(self,size):
@@ -196,11 +243,20 @@ class AssetCatalog:
         candidates={}
         for identity in identities:
             for r in self.by_source.get(identity,[]):candidates[(r["product"],r["export_source"])]=r
-        kind=prim.GetTypeName();digest=triangle_digest(usd_triangles(prim)) if kind=="Mesh" else None
+        kind=prim.GetTypeName();digest=None;n_points=0;n_faces=0
+        if kind=="Mesh":
+            mesh=UsdGeom.Mesh(prim)
+            n_points=len(mesh.GetPointsAttr().Get() or [])
+            n_faces=len(mesh.GetFaceVertexCountsAttr().Get() or [])
         matched=[]
         for record in candidates.values():
+            # Generated terrain identity is shared across seeds; reject a
+            # different authored point count before hashing 1e6-triangle GLBs.
+            if kind=="Mesh" and record.get("src_points") not in (None,n_points):continue
             r=record|self.geometry(record)
-            if kind=="Mesh":valid=r["triangle_sha256"]==digest
+            if kind=="Mesh":
+                if digest is None:digest=triangle_digest(usd_triangles(prim))
+                valid=r["triangle_sha256"]==digest
             elif kind=="Cube":valid=cube_matches(r["triangles"],float(UsdGeom.Cube(prim).GetSizeAttr().Get()))
             elif kind=="Sphere":valid=r.get("implicit")=="Sphere" and sphere_matches(r["triangles"],float(UsdGeom.Sphere(prim).GetRadiusAttr().Get()))
             elif kind=="Capsule":
@@ -214,16 +270,36 @@ class AssetCatalog:
         if not matched and kind=="Mesh":
             # Heterogeneous spawn can author a mesh whose digest was exported
             # under another env identity. Keep the join exact on triangle digest.
+            # Skip catalog meshes with more authored points than the live prim so
+            # a 4-point GroundPlane does not hash 1e6-triangle terrain products.
+            if digest is None:digest=triangle_digest(usd_triangles(prim))
+            duplicated_triangle_vertices=bool(n_faces) and n_points==3*n_faces
             for record in self.records:
+                src_points=record.get("src_points")
+                if src_points not in (None,) and n_points:
+                    if src_points>n_points:continue
+                    # Shared-vertex meshes (generated terrain) must keep the
+                    # authored point count; digest probes expand one vertex
+                    # per triangle corner and still need the looser join.
+                    if not duplicated_triangle_vertices and src_points!=n_points:continue
                 try:r=record|self.geometry(record)
                 except MappingError:continue
                 if r["triangle_sha256"]==digest:matched.append(r)
         if not matched:raise MappingError(f"unmapped/unsupported geometry {prim.GetPath()} type={kind}; authored identities={sorted(identities)}; require exact existing export and cached product")
         equivalence={(r["export_hash"],r["material_signature"]) for r in matched}
+        if len(equivalence)!=1 and kind=="Mesh":
+            # Same triangle digest can still be different GroundPlane exports
+            # (UV tile size). Keep the join exact on the live st primvar.
+            live_uv=usd_uv_set_gltf(prim)
+            if live_uv:
+                uv_matched=[r for r in matched if r.get("uv_set")==live_uv]
+                if uv_matched:
+                    matched=uv_matched
+                    equivalence={(r["export_hash"],r["material_signature"]) for r in matched}
         if len(equivalence)!=1:raise MappingError("ambiguous exported geometry/material identities: "+str(prim.GetPath()))
         r=sorted(matched,key=lambda x:(x["product"],x["manifest"]))[0]
         if sha(r["glb"])!=r["glb_sha256"] or sha(self.project/"Cache/pc"/r["product"])!=r["product_sha256"]:raise MappingError("export/product changed during preflight/binding")
-        return {k:v for k,v in r.items() if k not in ("triangles","material_signature")}|dict(geometry_verified=True,usd_path=str(prim.GetPath()),authored_identities=sorted(identities),composition_arcs=arcs)
+        return {k:v for k,v in r.items() if k not in ("triangles","material_signature","uv_set")}|dict(geometry_verified=True,usd_path=str(prim.GetPath()),authored_identities=sorted(identities),composition_arcs=arcs)
 
     def match_cable_segment(self,curve_prim,index):
         from pxr import UsdGeom
@@ -343,8 +419,34 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
             continue
         visuals,evidence=cached
         objects.append(dict(path=path,visuals=visuals));proof.append(dict(path=path,source_path=r.source_path,source_root=r.source_root,env_id=r.env_id,visuals=evidence))
+    # GroundPlane / generated terrain are global static prims, not Newton
+    # published bodies. Bind each visible mesh as a spawn-once owner whose
+    # visual local TM is the prim world transform; NativeHost keeps identity.
+    from isaaclab_o3de.native.provider import is_static_scene_path
+    published=set(paths)
+    for root_path in ("/World/ground","/World/Ground","/World/GroundPlane"):
+        root=stage.GetPrimAtPath(root_path)
+        if not root:continue
+        for prim in Usd.PrimRange(root,Usd.TraverseInstanceProxies()):
+            if not visible_geometry(prim):continue
+            path=str(prim.GetPath())
+            if path in published or not is_static_scene_path(path):continue
+            match=catalog.match(prim)
+            visual=dict(product=match["product"],**decompose(cache.GetLocalToWorldTransform(prim)))
+            mapping=mapping_by_manifest.get(match["manifest"])
+            if mapping is None:
+                from isaaclab_o3de.scene_import.native_material_payload import load_robot_mapping
+                mapping=load_robot_mapping(match["manifest"]);mapping_by_manifest[match["manifest"]]=mapping
+            from isaaclab_o3de.scene_import.native_material_payload import require_aligned_materials
+            identities=set(match.get("authored_identities") or ())
+            identities.update({match.get("export_source"),match.get("usd_path"),path})
+            materials=require_aligned_materials(mapping,identities,context="build_auto_objects "+path)
+            if materials:visual["materials"]=materials
+            objects.append(dict(path=path,visuals=[visual]))
+            proof.append(dict(path=path,source_path=path,source_root=root_path,env_id=None,visuals=[match|dict(local_rows=[[float(x) for x in row] for row in cache.GetLocalToWorldTransform(prim)])]))
     object_paths={x["path"] for x in objects}
-    if not object_paths or not object_paths.issubset(set(paths)):
+    static_paths={p for p in object_paths if is_static_scene_path(p)}
+    if not object_paths or not (object_paths-static_paths).issubset(set(paths)):
         raise MappingError("incomplete provider mapping")
     from isaaclab_o3de.renderers.visual_material_writer import build_visual_material_atom_targets
     path_map={}; textured=set()

@@ -39,6 +39,14 @@ def _vector(value: Any, size: int, name: str) -> list[float]:
     return array.tolist()
 
 
+_STATIC_SCENE_ROOTS = ("/World/ground", "/World/Ground", "/World/GroundPlane")
+
+
+def is_static_scene_path(path: str) -> bool:
+    """True for unpublished GroundPlane / terrain owners that stay at spawn pose."""
+    return any(path == root or path.startswith(root + "/") for root in _STATIC_SCENE_ROOTS)
+
+
 def _visual(value: dict) -> dict:
     if not isinstance(value, dict) or value.keys() - {"product", "position", "quaternion", "scale", "materials"}:
         raise ValueError("visual must contain only product, local transform fields, and optional materials")
@@ -88,7 +96,7 @@ class NativeSceneBinding:
             if not isinstance(obj, dict) or obj.keys() - {"path", "visuals"}:
                 raise ValueError("object must contain only path and visuals")
             path = obj.get("path")
-            if not isinstance(path, str) or path not in self._layout:
+            if not isinstance(path, str) or (path not in self._layout and not is_static_scene_path(path)):
                 raise ValueError(f"object path is not published: {path!r}")
             if path in entries:
                 raise ValueError(f"duplicate object path: {path}")
@@ -118,6 +126,9 @@ class NativeSceneBinding:
         if any(path not in self._ids for path in selected):
             raise ValueError("unknown requested object path")
         selected = tuple(sorted(selected))
+        # Static ground/terrain owners are spawn-once: NativeHost keeps their
+        # identity world TM, and they have no SceneDataProvider publication row.
+        selected = tuple(path for path in selected if path in self._rows)
         output = SceneDataFormat.Transform()
         provider_start = perf_counter_ns()
         if not self._provider.get_transforms(output, allow_passthrough=True):
@@ -129,7 +140,7 @@ class NativeSceneBinding:
         if source.shape != (len(self._layout), 7) or tuple(self._provider.backend.transform_paths) != self._layout:
             raise RuntimeError("provider publication layout changed while sampling")
         rows = np.array([self._rows[path] for path in selected], dtype=np.intp)
-        poses = source[rows]
+        poses = source[rows] if len(selected) else np.zeros((0, 7), dtype=np.float32)
         if not np.isfinite(poses).all():
             raise ValueError("published pose must be finite")
         norms = np.sum(poses[:, 3:].astype(np.float64) ** 2, axis=1)
