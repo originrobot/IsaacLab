@@ -382,6 +382,13 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
                 if not owner or str(owner.GetPath())!=r.source_path:continue
                 match=catalog.match(prim);local,_=cache.ComputeRelativeTransform(prim,body)
                 visual=dict(product=match["product"],**decompose(local))
+                # A published rigid-body mesh is its own body, so the relative
+                # transform is identity and authored xformOp:scale would be
+                # dropped. Keep the identity local pose (the body already
+                # carries world translation/rotation) and take scale from the
+                # prim world transform.
+                if prim.GetPath()==body.GetPath():
+                    visual["scale"]=list(decompose(cache.GetLocalToWorldTransform(prim))["scale"])
                 mapping=mapping_by_manifest.get(match["manifest"])
                 if mapping is None:
                     from isaaclab_o3de.scene_import.native_material_payload import load_robot_mapping
