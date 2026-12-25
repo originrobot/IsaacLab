@@ -95,8 +95,12 @@ def test_untextured_dome_3000_keeps_sky_ev_two_and_biases_ibl():
     assert plan["ibl_exposure"] == pytest.approx(2.0 - UNTEXTURED_IBL_EXPOSURE_BIAS)
 
 
-def test_textured_kloofendal_keeps_matching_sky_and_ibl_ev():
-    from isaaclab_o3de.native.task_lighting import plan_o3de_lighting, read_stage_lights
+def test_textured_kloofendal_raises_sky_ev_and_keeps_ibl_ev():
+    from isaaclab_o3de.native.task_lighting import (
+        TEXTURED_SKY_EXPOSURE_BIAS,
+        plan_o3de_lighting,
+        read_stage_lights,
+    )
 
     plan = plan_o3de_lighting(
         read_stage_lights(
@@ -113,7 +117,7 @@ def test_textured_kloofendal_keeps_matching_sky_and_ibl_ev():
         )
     )
     assert plan["mode"] == "kloofendal_dome"
-    assert plan["sky_exposure"] == pytest.approx(0.0)
+    assert plan["sky_exposure"] == pytest.approx(TEXTURED_SKY_EXPOSURE_BIAS)
     assert plan["ibl_exposure"] == pytest.approx(0.0)
 
 

@@ -19,8 +19,9 @@ Brightness conversion (not compared with Isaac Lab renders on this machine):
   intensities, including Reach 2500, change EV and therefore change brightness.
 * Untextured DomeLight keeps that sky EV so the uniform background stays aligned
   with OVRTX. IBL EV is 0.10 lower than sky EV, which restores subject contrast
-  on washed Direct scenes without darkening the sky. Textured domes keep sky
-  and IBL EV equal.
+  on washed Direct scenes without darkening the sky. Textured domes keep IBL EV
+  on the intensity reference and raise only sky EV by 0.90, because Atom ACES
+  otherwise displays the linear HDR sky darker than OVRTX.
 * Directional effective intensity maps to Sun intensity by ``effective / 2000``.
   Cartpole 2000 / exposure 0 stays at Sun 1.0, matching the previous accepted
   Cartpole readback. Atom converts the DirectionalLight intensity mode to Lux
@@ -62,11 +63,17 @@ DOME_REFERENCE_INTENSITY = 750.0
 # Untextured DomeLight: keep sky EV, lower only IBL so subjects are not washed
 # into the already-aligned uniform background.
 UNTEXTURED_IBL_EXPOSURE_BIAS = 0.10
+# Textured DomeLight: keep IBL EV on the intensity reference, raise only sky EV.
+# Atom ACES maps the linear kloofendal sky to about RGB(84, 116, 157); OVRTX
+# shows about RGB(139, 166, 194). 0.90 EV restores the background without
+# washing the already-aligned ground and subjects.
+TEXTURED_SKY_EXPOSURE_BIAS = 0.90
 
 BRIGHTNESS_NOTE = (
     "USD effective intensity is intensity * 2^exposure. Dome/sky EV is "
-    "log2(effective/750) with Lift kloofendal 750 as EV 0. Untextured dome "
+    "log2(effective/750) with Lift kloofendal 750 as IBL EV 0. Untextured dome "
     "color stays in the baked EXR. Untextured IBL EV is sky EV minus 0.10. "
+    "Textured sky EV is intensity EV plus 0.90. "
     "Directional Sun intensity is effective/2000 so Cartpole 2000 stays 1.0. "
     "Brightness conversion has been applied, but has not been compared with "
     "Isaac Lab renders."
@@ -371,10 +378,11 @@ def plan_o3de_lighting(lights: list[dict[str, Any]]) -> dict[str, Any]:
             color=tuple(float(x) for x in dome["color"]),
             textured=textured,
         )
-        plan["sky_exposure"] = ev
         if textured:
+            plan["sky_exposure"] = ev + TEXTURED_SKY_EXPOSURE_BIAS
             plan["ibl_exposure"] = ev
         else:
+            plan["sky_exposure"] = ev
             plan["ibl_exposure"] = ev - UNTEXTURED_IBL_EXPOSURE_BIAS
 
     if directional is not None:

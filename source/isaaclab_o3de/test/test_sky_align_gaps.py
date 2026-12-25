@@ -172,7 +172,11 @@ def test_dome_only_does_not_request_sun_rotation():
 
 
 def test_dome_exposure_follows_effective_intensity_from_lift_reference():
-    from isaaclab_o3de.native.task_lighting import plan_o3de_lighting, read_stage_lights
+    from isaaclab_o3de.native.task_lighting import (
+        TEXTURED_SKY_EXPOSURE_BIAS,
+        plan_o3de_lighting,
+        read_stage_lights,
+    )
 
     lift = plan_o3de_lighting(
         read_stage_lights(
@@ -217,9 +221,9 @@ def test_dome_exposure_follows_effective_intensity_from_lift_reference():
             )
         )
     )
-    assert lift["sky_exposure"] == pytest.approx(0.0)
+    assert lift["sky_exposure"] == pytest.approx(TEXTURED_SKY_EXPOSURE_BIAS)
     assert lift["ibl_exposure"] == pytest.approx(0.0)
-    assert brighter["sky_exposure"] == pytest.approx(1.0)
+    assert brighter["sky_exposure"] == pytest.approx(1.0 + TEXTURED_SKY_EXPOSURE_BIAS)
     assert brighter["ibl_exposure"] == pytest.approx(1.0)
     assert exposed["sky_exposure"] == pytest.approx(1.0)
 
