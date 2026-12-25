@@ -178,6 +178,50 @@ def visible_geometry(prim):
     image=UsdGeom.Imageable(prim)
     return image.ComputeVisibility()!="invisible" and image.ComputePurpose() in ("default","render")
 
+def collider_hidden_by_visual_sibling(prim, body):
+    """Skip CollisionAPI shapes when the body already has a visual shape.
+
+    Newton hides those colliders. Fourbar collision cubes stay USD-visible with
+    no displayColor, so binding them draws white overlays on the authored links.
+    A lone collider with no visual sibling stays visible, matching Newton.
+    """
+    from pxr import Usd, UsdPhysics
+    if not prim.HasAPI(UsdPhysics.CollisionAPI):
+        return False
+    for other in Usd.PrimRange(body, Usd.TraverseInstanceProxies()):
+        if other.GetPath() == prim.GetPath():
+            continue
+        if not visible_geometry(other):
+            continue
+        if other.HasAPI(UsdPhysics.CollisionAPI):
+            continue
+        return True
+    return False
+
+def display_color_materials(prim):
+    """Return a Native base_color payload from authored displayColor, if any."""
+    from pxr import UsdGeom
+    gprim = UsdGeom.Gprim(prim)
+    if not gprim:
+        return None
+    attr = gprim.GetDisplayColorAttr()
+    if not attr:
+        return None
+    value = attr.Get()
+    if not value:
+        return None
+    rgb = value[0]
+    return [dict(slot="mesh", base_color=[float(rgb[0]), float(rgb[1]), float(rgb[2])])]
+
+def apply_visual_materials(visual, materials, prim):
+    """Keep mapping materials; otherwise fall back to the prim displayColor."""
+    if materials:
+        visual["materials"] = materials
+        return
+    payload = display_color_materials(prim)
+    if payload:
+        visual["materials"] = payload
+
 def parse_newton_edge_body(path):
     marker="_edge_body_"
     if marker not in path:return None
@@ -423,7 +467,7 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
                 identities=set(match.get("authored_identities") or ())
                 identities.update({match.get("export_source"),match.get("usd_path"),str(curve.GetPath())})
                 materials=require_aligned_materials(mapping,identities,context="build_auto_objects "+str(curve.GetPath()))
-                if materials:visual["materials"]=materials
+                apply_visual_materials(visual, materials, curve)
                 bound[r.source_path]=([visual],[match|dict(local_rows=local)])
             cached=bound[r.source_path]
             visuals,evidence=cached
@@ -433,6 +477,7 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
             visuals=[];evidence=[]
             for prim in Usd.PrimRange(body,Usd.TraverseInstanceProxies()):
                 if not visible_geometry(prim):continue
+                if collider_hidden_by_visual_sibling(prim, body):continue
                 owner=prim
                 while owner and str(owner.GetPath()) not in sources:owner=owner.GetParent()
                 if not owner or str(owner.GetPath())!=r.source_path:continue
@@ -453,7 +498,7 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
                 identities=set(match.get("authored_identities") or ())
                 identities.update({match.get("export_source"),match.get("usd_path"),str(prim.GetPath())})
                 materials=require_aligned_materials(mapping,identities,context="build_auto_objects "+str(prim.GetPath()))
-                if materials:visual["materials"]=materials
+                apply_visual_materials(visual, materials, prim)
                 visuals.append(visual)
                 evidence.append(match|dict(local_rows=[[float(x) for x in row] for row in local]))
             if not visuals:
@@ -504,7 +549,7 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
             identities=set(match.get("authored_identities") or ())
             identities.update({match.get("export_source"),match.get("usd_path"),path})
             materials=require_aligned_materials(mapping,identities,context="build_auto_objects "+path)
-            if materials:visual["materials"]=materials
+            apply_visual_materials(visual, materials, prim)
             objects.append(dict(path=path,visuals=[visual]))
             proof.append(dict(path=path,source_path=path,source_root=root_path,env_id=None,visuals=[match|dict(local_rows=[[float(x) for x in row] for row in cache.GetLocalToWorldTransform(prim)])]))
     # Other authored visibles that Newton never publishes, such as a static
@@ -519,6 +564,7 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
     object_paths_now={x["path"] for x in objects}
     for prim in Usd.PrimRange(stage.GetPseudoRoot(),Usd.TraverseInstanceProxies()):
         if not visible_geometry(prim):continue
+        if collider_hidden_by_visual_sibling(prim, prim.GetParent() or prim):continue
         path=str(prim.GetPath())
         if path in object_paths_now or path in mapped_usd or path in published:continue
         owner=prim;owned=False
@@ -538,7 +584,7 @@ def build_auto_objects(provider,stage,env_count,project,plan,catalog=None):
         identities=set(match.get("authored_identities") or ())
         identities.update({match.get("export_source"),match.get("usd_path"),path})
         materials=require_aligned_materials(mapping,identities,context="build_auto_objects "+path)
-        if materials:visual["materials"]=materials
+        apply_visual_materials(visual, materials, prim)
         objects.append(dict(path=path,visuals=[visual]))
         proof.append(dict(path=path,source_path=path,source_root=path,env_id=None,visuals=[match|dict(local_rows=[[float(x) for x in row] for row in cache.GetLocalToWorldTransform(prim)])]))
         object_paths_now.add(path)
