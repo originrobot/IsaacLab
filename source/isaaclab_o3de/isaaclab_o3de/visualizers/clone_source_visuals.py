@@ -1,3 +1,8 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
 """Resolve kitless Newton body paths to authored USD clone sources.
 
 In kitless Newton+O3DE, UsdReplicateContext is not registered, so destination
@@ -5,10 +10,11 @@ env_1+ labels exist on the physics model without corresponding USD prims.
 Visual local transforms must be read from the official clone-plan source.
 Published destination paths remain the object identity for pose updates.
 """
+
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 from isaaclab.cloner import path as cloner_path
 
@@ -38,9 +44,7 @@ def _allowed_template_groups(plan, published_path: str) -> tuple[set[int], int |
                 raise SourceResolutionError(f"published body is not in the clone plan: {published_path}")
             env_id = int(found.instance)
             if env_id < 0 or env_id >= num_worlds:
-                raise SourceResolutionError(
-                    f"environment id {env_id} is outside the clone plan: {published_path}"
-                )
+                raise SourceResolutionError(f"environment id {env_id} is outside the clone plan: {published_path}")
     allowed = {0}
     if env_id is not None:
         allowed.add(int(layout[env_id]) + 1)
@@ -56,9 +60,7 @@ def resolve_published_body_source(plan, published_path: str) -> SourceResolution
     matches: list[tuple[int, str, str, str, int | None]] = []
     for group in sorted(allowed):
         start, end = int(starts[group]), int(starts[group + 1])
-        for asset, template in zip(
-            plan.topology.world_prototypes[start:end], templates[start:end], strict=True
-        ):
+        for asset, template in zip(plan.topology.world_prototypes[start:end], templates[start:end], strict=True):
             source = sources[int(asset)]
             if source is None:
                 continue
@@ -144,18 +146,30 @@ def bind_published_bodies(plan, published_paths, stage, mapping):
                 raise SourceResolutionError(f"Franka visual not in clone source USD: {usd_path}")
             pose = decompose(visual["local"])
             item = dict(product=spec["product"], **pose)
-            from isaaclab_o3de.scene_import.native_material_payload import maybe_parse_mapping, unique_materials_for_identities
+            from isaaclab_o3de.scene_import.native_material_payload import (
+                maybe_parse_mapping,
+                unique_materials_for_identities,
+            )
+
             parsed = maybe_parse_mapping(mapping)
             if parsed is not None:
                 payload = unique_materials_for_identities(parsed, {spec.get("prim_path")})
                 if payload is None:
-                    raise SourceResolutionError("could not uniquely align a mapping visual for materials: " + str(spec.get("prim_path")))
+                    raise SourceResolutionError(
+                        "could not uniquely align a mapping visual for materials: " + str(spec.get("prim_path"))
+                    )
                 if payload:
                     item["materials"] = payload
             elif mapping.get("materials") or mapping.get("mesh_assets"):
                 raise SourceResolutionError("mapping looks like schema v2 but could not be parsed for materials")
             visuals.append(item)
-            evidence.append(dict(usd_path=usd_path, manifest_mesh=spec.get("mesh_asset_id", spec["product"]), local_rows=visual["local"]))
+            evidence.append(
+                dict(
+                    usd_path=usd_path,
+                    manifest_mesh=spec.get("mesh_asset_id", spec["product"]),
+                    local_rows=visual["local"],
+                )
+            )
         objects.append(dict(path=published, visuals=visuals))
         proof.append(dict(path=published, source_path=resolved.source_path, env_id=resolved.env_id, visuals=evidence))
     return objects, proof
@@ -166,7 +180,10 @@ def select_geometry(assets, low, high, points, faces, implicit):
     for asset in assets:
         if asset.get("implicit") != implicit or asset.get("src_points") != points or asset.get("src_faces") != faces:
             continue
-        if all(abs(float(x) - float(y)) < 1e-6 for x, y in zip(asset["bbox_min"] + asset["bbox_max"], list(low) + list(high))):
+        if all(
+            abs(float(x) - float(y)) < 1e-6
+            for x, y in zip(asset["bbox_min"] + asset["bbox_max"], list(low) + list(high))
+        ):
             candidates.append(asset)
     if len(candidates) != 1:
         raise ValueError(f"existing geometry candidates={len(candidates)}; no export/fallback permitted")
@@ -177,10 +194,13 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
     """Bind actual published body paths; reuse only pre-existing cached visual products.
 
     Visuals and local transforms are read from official clone-plan USD sources. The
-    published destination path remains the native object identity. This is not a
-    general importer and does not invent missing env prims.
+    published destination path remains the native object identity. Mapping
+    ``static_objects`` that Newton never publishes, such as GroundPlane, are
+    spawn-once owners at the authored visual prim. This is not a general importer
+    and does not invent missing env prims.
     """
     from pxr import Usd, UsdGeom
+
     from isaaclab.sim import SimulationContext
 
     if plan is None:
@@ -203,7 +223,12 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
     assets = {a["mesh_asset_id"]: a for a in mapping["mesh_assets"]}
     robot = {x["link"]: x for x in mapping["robots"][0]["links"]}
     dynamics = {x["name"]: x for x in mapping["dynamic_objects"]}
-    candidates = {v["mesh_asset_id"] for o in dynamics.values() for vv in [o["visuals"], *o.get("env_visuals", {}).values()] for v in vv}
+    candidates = {
+        v["mesh_asset_id"]
+        for o in dynamics.values()
+        for vv in [o["visuals"], *o.get("env_visuals", {}).values()]
+        for v in vv
+    }
     object_assets = [assets[k] for k in candidates if k.startswith("lift_franka/")]
     cache = UsdGeom.XformCache()
     result = []
@@ -238,15 +263,28 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
                 local, _ = cache.ComputeRelativeTransform(prim, body)
                 asset = assets[spec["mesh_asset_id"]]
                 visual = dict(product=asset["o3de_product"], **decompose(local))
-                from isaaclab_o3de.scene_import.native_material_payload import parse_or_reject_full_mapping, unique_materials_for_identities
+                from isaaclab_o3de.scene_import.native_material_payload import (
+                    parse_or_reject_full_mapping,
+                    unique_materials_for_identities,
+                )
+
                 parsed = parse_or_reject_full_mapping(mapping, context="build_objects")
                 payload = unique_materials_for_identities(parsed, {spec.get("prim_path"), str(prim.GetPath())})
                 if payload is None:
-                    raise SourceResolutionError("could not uniquely align a mapping visual for materials: " + spec["prim_path"])
+                    raise SourceResolutionError(
+                        "could not uniquely align a mapping visual for materials: " + spec["prim_path"]
+                    )
                 if payload:
                     visual["materials"] = payload
                 visuals.append(visual)
-                evidence.append(dict(usd_path=str(prim.GetPath()), source_path=resolved.source_path, manifest_mesh=asset["mesh_asset_id"], local_rows=[[float(x) for x in row] for row in local]))
+                evidence.append(
+                    dict(
+                        usd_path=str(prim.GetPath()),
+                        source_path=resolved.source_path,
+                        manifest_mesh=asset["mesh_asset_id"],
+                        local_rows=[[float(x) for x in row] for row in local],
+                    )
+                )
         elif leaf in dynamics:
             source_meshes = []
             for prim in Usd.PrimRange(body, Usd.TraverseInstanceProxies()):
@@ -275,15 +313,32 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
             asset = select_geometry(object_assets, low, high, count, faces, implicit)
             local, _ = cache.ComputeRelativeTransform(prim, body)
             visual = dict(product=asset["o3de_product"], **decompose(local))
-            from isaaclab_o3de.scene_import.native_material_payload import parse_or_reject_full_mapping, unique_materials_for_identities
+            from isaaclab_o3de.scene_import.native_material_payload import (
+                parse_or_reject_full_mapping,
+                unique_materials_for_identities,
+            )
+
             parsed = parse_or_reject_full_mapping(mapping, context="build_objects")
             payload = unique_materials_for_identities(parsed, {str(prim.GetPath())})
             if payload is None:
-                raise SourceResolutionError("could not uniquely align a mapping visual for materials: " + str(prim.GetPath()))
+                raise SourceResolutionError(
+                    "could not uniquely align a mapping visual for materials: " + str(prim.GetPath())
+                )
             if payload:
                 visual["materials"] = payload
             visuals.append(visual)
-            evidence.append(dict(usd_path=str(prim.GetPath()), source_path=resolved.source_path, manifest_mesh=asset["mesh_asset_id"], bbox_min=low, bbox_max=high, points=count, faces=faces, implicit=implicit))
+            evidence.append(
+                dict(
+                    usd_path=str(prim.GetPath()),
+                    source_path=resolved.source_path,
+                    manifest_mesh=asset["mesh_asset_id"],
+                    bbox_min=low,
+                    bbox_max=high,
+                    points=count,
+                    faces=faces,
+                    implicit=implicit,
+                )
+            )
         else:
             raise SourceResolutionError("unmapped real task body: " + path)
         for visual in visuals:
@@ -292,4 +347,69 @@ def build_objects(provider, stage, mapping, env_count, project, plan=None):
         result.append(dict(path=path, visuals=visuals))
         proof.append(dict(path=path, source_path=resolved.source_path, env_id=resolved.env_id, visuals=evidence))
     assert len(result) == bodies_per_env * env_count, (len(result), env_count)
+    _append_mapping_static_objects(result, proof, stage, mapping, assets, cache, project, env_count)
     return result, proof
+
+
+def _static_visual_specs(static: dict, env_count: int) -> list[dict]:
+    """Return the authored static visuals for env 0, falling back to shared visuals."""
+    env_visuals = static.get("env_visuals") or {}
+    if env_visuals:
+        selected = env_visuals.get("0", env_visuals.get(0))
+        if selected:
+            return list(selected)
+        if env_count == 1:
+            raise SourceResolutionError(f"static {static.get('name')!r} has env_visuals but none for env 0")
+    return list(static.get("visuals") or [])
+
+
+def _append_mapping_static_objects(result, proof, stage, mapping, assets, cache, project, env_count) -> None:
+    """Bind unpublished mapping static objects as spawn-once owners.
+
+    NativeHost keeps these owners at identity. The visual therefore carries the
+    live prim world transform, matching auto-mapping GroundPlane / terrain.
+    """
+    from isaaclab_o3de.scene_import.native_material_payload import (
+        parse_or_reject_full_mapping,
+        unique_materials_for_identities,
+    )
+
+    mapped_paths = {obj["path"] for obj in result}
+    parsed = parse_or_reject_full_mapping(mapping, context="build_objects")
+    for static in mapping.get("static_objects") or []:
+        for spec in _static_visual_specs(static, env_count):
+            prim_path = spec.get("prim_path")
+            if not prim_path or prim_path in mapped_paths:
+                continue
+            prim = stage.GetPrimAtPath(prim_path)
+            if not prim:
+                raise SourceResolutionError("mapping static visual missing on stage: " + prim_path)
+            asset_id = spec.get("mesh_asset_id")
+            if asset_id not in assets:
+                raise SourceResolutionError("mapping static mesh_asset_id missing: " + str(asset_id))
+            asset = assets[asset_id]
+            visual = dict(product=asset["o3de_product"], **decompose(cache.GetLocalToWorldTransform(prim)))
+            payload = unique_materials_for_identities(parsed, {prim_path, spec.get("prim_path")})
+            if payload is None:
+                raise SourceResolutionError("could not uniquely align a mapping visual for materials: " + prim_path)
+            if payload:
+                visual["materials"] = payload
+            if not (project / "Cache/pc" / visual["product"]).is_file():
+                raise SourceResolutionError("required existing model missing " + visual["product"])
+            result.append(dict(path=prim_path, visuals=[visual]))
+            proof.append(
+                dict(
+                    path=prim_path,
+                    source_path=prim_path,
+                    env_id=None,
+                    visuals=[
+                        dict(
+                            usd_path=prim_path,
+                            source_path=prim_path,
+                            manifest_mesh=asset_id,
+                            local_rows=[[float(x) for x in row] for row in cache.GetLocalToWorldTransform(prim)],
+                        )
+                    ],
+                )
+            )
+            mapped_paths.add(prim_path)
