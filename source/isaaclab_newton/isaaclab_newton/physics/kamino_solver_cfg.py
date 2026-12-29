@@ -28,6 +28,25 @@ def _cfg_to_dict(cfg: Any) -> dict[str, Any]:
     return to_dict(cfg)
 
 
+def _newton_dvi_solver_api() -> tuple[str, type]:
+    """Return the installed Newton dynamics-solver name and config type for DVI/SCC.
+
+    Newton 1.9 exports ``DVISolverConfig`` and ``dynamics_solver="dvi"``. Later
+    Newton revisions renamed that solver to SCC while keeping the same fields.
+    """
+    from newton._src.solvers.kamino import config as kamino_config
+
+    scc_cls = getattr(kamino_config, "SCCSolverConfig", None)
+    if scc_cls is not None:
+        return "scc", scc_cls
+    dvi_cls = getattr(kamino_config, "DVISolverConfig", None)
+    if dvi_cls is None:
+        raise ImportError(
+            "Newton Kamino config exports neither SCCSolverConfig nor DVISolverConfig."
+        )
+    return "dvi", dvi_cls
+
+
 @configclass
 class KaminoPADMMCfg:
     """P-ADMM forward-dynamics solver parameters for Kamino."""
@@ -324,7 +343,7 @@ class _KaminoSolverCfgBase(NewtonSolverCfg):
     This field is applied by :meth:`build` and is not forwarded to Newton.
     """
 
-    def _get_dynamics_solver_config(self) -> tuple[Literal["padmm", "dvi"], dict[str, Any]]:
+    def _get_dynamics_solver_config(self) -> tuple[Literal["padmm", "scc", "dvi"], dict[str, Any]]:
         """Return the selected Newton solver name and its configuration keyword arguments."""
         raise NotImplementedError
 
@@ -338,12 +357,13 @@ class _KaminoSolverCfgBase(NewtonSolverCfg):
             CollisionDetectorConfig,
             ConstrainedDynamicsConfig,
             ConstraintStabilizationConfig,
-            DVISolverConfig,
             ForwardKinematicsSolverConfig,
             MaterialManagerConfig,
             PADMMSolverConfig,
         )
         from newton.solvers import SolverKamino
+
+        dvi_solver_name, dvi_solver_config_cls = _newton_dvi_solver_api()
 
         # Kamino Manager will set the automatic value before calling this method.
         # This is a fallback to true if that mechanism was bypassed.
@@ -358,7 +378,7 @@ class _KaminoSolverCfgBase(NewtonSolverCfg):
         # Initialize all solver configs with default values.
         solver_config_types = {
             "padmm": PADMMSolverConfig,
-            "dvi": DVISolverConfig,
+            dvi_solver_name: dvi_solver_config_cls,
         }
         solver_configs = {name: config_type() for name, config_type in solver_config_types.items()}
 
@@ -408,6 +428,7 @@ class KaminoDVISolverCfg(_KaminoSolverCfgBase):
     dynamics_solver_cfg: KaminoDVICfg = field(default_factory=KaminoDVICfg)
     """DVI forward-dynamics solver parameters."""
 
-    def _get_dynamics_solver_config(self) -> tuple[Literal["dvi"], dict[str, Any]]:
-        """Return DVI and its configuration keyword arguments."""
-        return "dvi", _cfg_to_dict(self.dynamics_solver_cfg)
+    def _get_dynamics_solver_config(self) -> tuple[Literal["scc", "dvi"], dict[str, Any]]:
+        """Return DVI under the name exported by the installed Newton package."""
+        dvi_solver_name, _ = _newton_dvi_solver_api()
+        return dvi_solver_name, _cfg_to_dict(self.dynamics_solver_cfg)

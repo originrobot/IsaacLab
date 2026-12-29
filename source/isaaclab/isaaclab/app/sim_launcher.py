@@ -29,6 +29,7 @@ from isaaclab_visualizers.kit import KitBackendCfg
 from isaaclab_visualizers.newton import NewtonGLBackendCfg, NewtonRTXBackendCfg
 from isaaclab_visualizers.rerun import RerunBackendCfg
 from isaaclab_visualizers.viser import ViserBackendCfg
+from isaaclab_o3de.visualizers import O3DEBackendCfg
 
 from ..envs.utils.video_recorder_cfg import CAPTURE_VISUALIZER_TYPES, VideoRecorderCfg, parse_video_source
 from ..physics.physics_manager_cfg import PhysicsCfg, PhysxAutoCfg, _resolve_physx_auto_cfg
@@ -201,6 +202,7 @@ def validate_launch(  # noqa: C901
         "newton_rtx": NewtonRTXBackendCfg,
         "rerun": RerunBackendCfg,
         "viser": ViserBackendCfg,
+        "o3de": O3DEBackendCfg,
     }
     selection = launcher_args.get("visualizer")
     if isinstance(selection, str):

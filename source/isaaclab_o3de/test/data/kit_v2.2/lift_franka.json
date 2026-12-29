@@ -1,0 +1,2614 @@
+{
+ "manifest_version": 3,
+ "kit_version": "v2.2",
+ "kind": "scene",
+ "asset_id": "lift_franka",
+ "export_name": "lift_franka",
+ "source_usd": "isaaclab:Isaac-Lift-Franka",
+ "variants": {},
+ "units": "meters",
+ "up_axis": "Z",
+ "gltf_axis_conversion": "zup_to_gltf_negx_z_y__o3de_net_identity",
+ "gltf_export_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_gltf_import_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_net_transform": "identity",
+ "stage_meters_per_unit": 1.0,
+ "mesh_id_rule": "meshhash-v1",
+ "count_convention": "visible-render (purpose default|render, not invisible)",
+ "scene": {
+  "env_root": "/World/envs",
+  "envs_exported": [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15
+  ],
+  "max_envs": 16,
+  "skip": [
+   "/World/envs/env_[^/]+/Robot"
+  ],
+  "env_sources": {
+   "0": 0,
+   "1": 0,
+   "2": 2,
+   "3": 2,
+   "4": 4,
+   "5": 4,
+   "6": 6,
+   "7": 6,
+   "8": 8,
+   "9": 8,
+   "10": 10,
+   "11": 10,
+   "12": 12,
+   "13": 12,
+   "14": 14,
+   "15": 14
+  },
+  "task": "Isaac-Lift-Franka",
+  "num_envs": 16,
+  "presets": [
+   "physics=newton_mjwarp"
+  ],
+  "articulations": [
+   {
+    "name": "robot",
+    "prim_path": "/World/envs/env_[^/]+/Robot",
+    "spawn_scale": null
+   }
+  ],
+  "clone_strategy": "sequential",
+  "world_prototype_layout": [
+   0,
+   0,
+   1,
+   1,
+   2,
+   2,
+   3,
+   3,
+   4,
+   4,
+   5,
+   5,
+   6,
+   6,
+   7,
+   7
+  ]
+ },
+ "mesh_assets": [
+  {
+   "mesh_asset_id": "lift_franka/1a4a9d675f7d4cb3",
+   "content_hash": "1a4a9d675f7d4cb344a5acd0fed654e5c379c6c5be7647685310bb98d205ce98",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/1a4a9d675f7d4cb3.glb",
+   "usd_source": "/World/envs/env_12/Object/geometry/mesh",
+   "usd_source_example": "/World/envs/env_12/Object/geometry/mesh",
+   "bbox_min": [
+    -0.024967912584543228,
+    -0.024967912584543228,
+    -0.125
+   ],
+   "bbox_max": [
+    0.024967912584543228,
+    0.024967912584543228,
+    0.125
+   ],
+   "src_points": 1922,
+   "src_faces": 3840,
+   "tris": 3840,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 3840,
+     "verts": 11520
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/2fc37aaaf426d548",
+   "content_hash": "2fc37aaaf426d54800d4cccd1879cfcfbe203fa736c98c70d402d8ef302afa9f",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/2fc37aaaf426d548.glb",
+   "usd_source": "/World/GroundPlane/Environment/Geometry",
+   "usd_source_example": "/World/GroundPlane/Environment/Geometry",
+   "bbox_min": [
+    -0.5,
+    -0.5,
+    0.0
+   ],
+   "bbox_max": [
+    0.5,
+    0.5,
+    0.0
+   ],
+   "src_points": 4,
+   "src_faces": 1,
+   "tris": 2,
+   "has_uv": true,
+   "uv_primvar": "st",
+   "uv_reason": "texcoord_role",
+   "uv_generated": false,
+   "has_normals": true,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 2,
+     "verts": 4
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/3a24a056063d5249",
+   "content_hash": "3a24a056063d5249a6e76d3333a160a3027af630cf4d25ee4066b48fc746dd6b",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/3a24a056063d5249.glb",
+   "usd_source": "/World/envs/env_4/Object/geometry/mesh",
+   "usd_source_example": "/World/envs/env_4/Object/geometry/mesh",
+   "bbox_min": [
+    -0.012500000186264515,
+    -0.012500000186264515,
+    -0.02500000037252903
+   ],
+   "bbox_max": [
+    0.012500000186264515,
+    0.012500000186264515,
+    0.02500000037252903
+   ],
+   "src_points": 8,
+   "src_faces": 12,
+   "tris": 12,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 12,
+     "verts": 36
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/59e074ff53dc95a8",
+   "content_hash": "59e074ff53dc95a8b1a88e229aef51a576127f0a983f75b2add6422237724495",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/59e074ff53dc95a8.glb",
+   "usd_source": "/World/envs/env_6/Object/geometry/mesh",
+   "usd_source_example": "/World/envs/env_6/Object/geometry/mesh",
+   "bbox_min": [
+    -0.004999999888241291,
+    -0.02500000037252903,
+    -0.02500000037252903
+   ],
+   "bbox_max": [
+    0.004999999888241291,
+    0.02500000037252903,
+    0.02500000037252903
+   ],
+   "src_points": 8,
+   "src_faces": 12,
+   "tris": 12,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 12,
+     "verts": 36
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/6a967eac0312d32a",
+   "content_hash": "6a967eac0312d32af98a46deb70f58c6b0ec06d3f057af809f58665746c15311",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/6a967eac0312d32a.glb",
+   "usd_source": "/World/envs/env_2/Object/geometry/mesh",
+   "usd_source_example": "/World/envs/env_2/Object/geometry/mesh",
+   "bbox_min": [
+    -0.012500000186264515,
+    -0.02500000037252903,
+    -0.02500000037252903
+   ],
+   "bbox_max": [
+    0.012500000186264515,
+    0.02500000037252903,
+    0.02500000037252903
+   ],
+   "src_points": 8,
+   "src_faces": 12,
+   "tris": 12,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 12,
+     "verts": 36
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/8b6858920e30d9f3",
+   "content_hash": "8b6858920e30d9f3c0ed75534720fdcb997f42cf7c8754904255a885328e4aa2",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/8b6858920e30d9f3.glb",
+   "usd_source": "/World/envs/env_0/Object/geometry/mesh",
+   "usd_source_example": "/World/envs/env_0/Object/geometry/mesh",
+   "bbox_min": [
+    -0.02500000037252903,
+    -0.02500000037252903,
+    -0.02500000037252903
+   ],
+   "bbox_max": [
+    0.02500000037252903,
+    0.02500000037252903,
+    0.02500000037252903
+   ],
+   "src_points": 8,
+   "src_faces": 12,
+   "tris": 12,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 12,
+     "verts": 36
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/9b375fa684b1b133",
+   "content_hash": "9b375fa684b1b133c104febfb4ddc93392c6468eaa98257880f28761e646e821",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/9b375fa684b1b133.glb",
+   "usd_source": "/World/envs/env_8/Object/geometry/mesh",
+   "usd_source_example": "/World/envs/env_8/Object/geometry/mesh",
+   "bbox_min": [
+    -0.019974330440163612,
+    -0.019974330440163612,
+    -0.019999999552965164
+   ],
+   "bbox_max": [
+    0.019974330440163612,
+    0.019974330440163612,
+    0.019999999552965164
+   ],
+   "src_points": 1922,
+   "src_faces": 3840,
+   "tris": 3840,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 3840,
+     "verts": 11520
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "content_hash": "a1400c28931c379695d8d162d991dcc53e2ee9fd7c8cee84d77065243b41ea86",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/a1400c28931c3796.glb",
+   "usd_source": "/World/envs/env_0/table/geometry/mesh",
+   "usd_source_example": "/World/envs/env_0/table/geometry/mesh",
+   "bbox_min": [
+    -0.02,
+    -0.02,
+    -0.02
+   ],
+   "bbox_max": [
+    0.02,
+    0.02,
+    0.02
+   ],
+   "src_points": 0,
+   "src_faces": 12,
+   "tris": 12,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": true,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": "Cube",
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 12,
+     "verts": 36
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/c8402126b562ba4a",
+   "content_hash": "c8402126b562ba4af6eb8e0236d1d5381f2d6e8013d627bed0ddf9eeb5dafca4",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/c8402126b562ba4a.glb",
+   "usd_source": "/World/envs/env_14/Object/geometry/mesh",
+   "usd_source_example": "/World/envs/env_14/Object/geometry/mesh",
+   "bbox_min": [
+    -0.009987165220081806,
+    -0.009987165220081806,
+    -0.10999999940395355
+   ],
+   "bbox_max": [
+    0.009987165220081806,
+    0.009987165220081806,
+    0.10999999940395355
+   ],
+   "src_points": 1922,
+   "src_faces": 3840,
+   "tris": 3840,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 3840,
+     "verts": 11520
+    }
+   ]
+  },
+  {
+   "mesh_asset_id": "lift_franka/f07ce10277c2c944",
+   "content_hash": "f07ce10277c2c9440ad8963d62eeeee01ccd9d2562fb0d38ca6e00fbc5c36ce9",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/f07ce10277c2c944.glb",
+   "usd_source": "/World/envs/env_10/Object/geometry/mesh",
+   "usd_source_example": "/World/envs/env_10/Object/geometry/mesh",
+   "bbox_min": [
+    -0.024967912584543228,
+    -0.024967912584543228,
+    -0.07500000298023224
+   ],
+   "bbox_max": [
+    0.024967912584543228,
+    0.024967912584543228,
+    0.07500000298023224
+   ],
+   "src_points": 1922,
+   "src_faces": 3840,
+   "tris": 3840,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 3840,
+     "verts": 11520
+    }
+   ]
+  }
+ ],
+ "materials": {
+  "/World/GroundPlane/Looks/theGrid": {
+   "source": "mdl:OmniPBR.mdl",
+   "usd_path": "/World/GroundPlane/Looks/theGrid",
+   "material_outputs": [
+    "mdl:displacement",
+    "mdl:surface",
+    "mdl:volume"
+   ],
+   "mdl_sub_identifier": "OmniPBR",
+   "base_color": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "base_color_texture": "<asset-cache>/https/omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.2/Isaac/IsaacLab/Environments/Grid/default_ground_plane_checker_v1/Materials/Textures/default_ground_plane_albedo.png",
+   "base_color_tint": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "project_uvw": false,
+   "roughness": 1.0,
+   "roughness_texture": "<asset-cache>/https/omniverse-content-production.s3-us-west-2.amazonaws.com/Assets/Isaac/6.2/Isaac/IsaacLab/Environments/Grid/default_ground_plane_checker_v1/Materials/Textures/default_ground_plane_roughness.png",
+   "specular_level": 0.25,
+   "uv_scale": [
+    1.0,
+    1.0
+   ],
+   "unmapped_inputs": {
+    "reflection_roughness_texture_influence": 1.0
+   }
+  },
+  "/World/envs/env_0/table/geometry/material": {
+   "source": "UsdPreviewSurface",
+   "usd_path": "/World/envs/env_0/table/geometry/material",
+   "material_outputs": [
+    "displacement",
+    "surface"
+   ],
+   "base_color": [
+    0.25,
+    0.15000000596046448,
+    0.15000000596046448
+   ],
+   "emissive_color": [
+    0.0,
+    0.0,
+    0.0
+   ],
+   "metallic": 0.0,
+   "opacity": 1.0,
+   "roughness": 0.5
+  }
+ },
+ "visual_prims": [
+  {
+   "prim_path": "/World/GroundPlane/Environment/Geometry",
+   "mesh_asset_id": "lift_franka/2fc37aaaf426d548",
+   "env": null,
+   "material": "/World/GroundPlane/Looks/theGrid",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     100.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     100.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "static",
+   "object": "GroundPlane",
+   "body_path": null,
+   "local_to_link": null
+  },
+  {
+   "prim_path": "/World/envs/env_0/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/8b6858920e30d9f3",
+   "env": 0,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     3.95
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     -4.4
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_0/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_0/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 0,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     3.95
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     -4.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_1/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/8b6858920e30d9f3",
+   "env": 1,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     3.95
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     -1.4
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_0/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_1/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 1,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     3.95
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     -1.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_10/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/f07ce10277c2c944",
+   "env": 10,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -2.05
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     1.6
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_10/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_10/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 10,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     -2.05
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     1.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_11/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/f07ce10277c2c944",
+   "env": 11,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -2.05
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     4.6
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_10/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 10
+  },
+  {
+   "prim_path": "/World/envs/env_11/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 11,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     -2.05
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     4.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_12/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/1a4a9d675f7d4cb3",
+   "env": 12,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -5.05
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     -4.4
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_12/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_12/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 12,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     -5.05
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     -4.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_13/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/1a4a9d675f7d4cb3",
+   "env": 13,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -5.05
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     -1.4
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_12/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 12
+  },
+  {
+   "prim_path": "/World/envs/env_13/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 13,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     -5.05
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     -1.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_14/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/c8402126b562ba4a",
+   "env": 14,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -5.05
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     1.6
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_14/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_14/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 14,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     -5.05
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     1.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_15/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/c8402126b562ba4a",
+   "env": 15,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -5.05
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     4.6
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_14/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 14
+  },
+  {
+   "prim_path": "/World/envs/env_15/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 15,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     -5.05
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     4.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_2/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/6a967eac0312d32a",
+   "env": 2,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     3.95
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     1.6
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_2/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_2/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 2,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     3.95
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     1.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_3/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/6a967eac0312d32a",
+   "env": 3,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     3.95
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     4.6
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_2/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 2
+  },
+  {
+   "prim_path": "/World/envs/env_3/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 3,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     3.95
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     4.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_4/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/3a24a056063d5249",
+   "env": 4,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.95
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     -4.4
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_4/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_4/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 4,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.95
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     -4.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_5/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/3a24a056063d5249",
+   "env": 5,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.95
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     -1.4
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_4/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 4
+  },
+  {
+   "prim_path": "/World/envs/env_5/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 5,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.95
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     -1.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_6/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/59e074ff53dc95a8",
+   "env": 6,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.95
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     1.6
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_6/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_6/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 6,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.95
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     1.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_7/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/59e074ff53dc95a8",
+   "env": 7,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.95
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     4.6
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_6/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 6
+  },
+  {
+   "prim_path": "/World/envs/env_7/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 7,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.95
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     4.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_8/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/9b375fa684b1b133",
+   "env": 8,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -2.05
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     -4.4
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_8/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ]
+  },
+  {
+   "prim_path": "/World/envs/env_8/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 8,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     -2.05
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     -4.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  },
+  {
+   "prim_path": "/World/envs/env_9/Object/geometry/mesh",
+   "mesh_asset_id": "lift_franka/9b375fa684b1b133",
+   "env": 9,
+   "material": null,
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     -2.05
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     -1.4
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.35
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "Object",
+   "body_path": "/World/envs/env_8/Object",
+   "local_to_link": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 8
+  },
+  {
+   "prim_path": "/World/envs/env_9/table/geometry/mesh",
+   "mesh_asset_id": "lift_franka/a1400c28931c3796",
+   "env": 9,
+   "material": "/World/envs/env_0/table/geometry/material",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     -2.05
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     -1.5
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.235
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "dynamic",
+   "object": "table",
+   "body_path": "/World/envs/env_0/table",
+   "local_to_link": [
+    [
+     20.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     37.5,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "replicated_from_env": 0
+  }
+ ],
+ "stats": {
+  "unique_meshes": 10,
+  "visual_prims": 33,
+  "replicated_prims": 23,
+  "tris_total": 15422,
+  "normals_repaired": 0,
+  "normals_fallback_default": 0,
+  "seconds": 0.06
+ }
+}

@@ -1,0 +1,209 @@
+{
+ "manifest_version": 3,
+ "kit_version": "v2.2",
+ "kind": "scene",
+ "asset_id": "rough_anymal",
+ "export_name": "rough_anymal",
+ "source_usd": "isaaclab:Isaac-Velocity-Rough-AnymalD",
+ "variants": {},
+ "units": "meters",
+ "up_axis": "Z",
+ "gltf_axis_conversion": "zup_to_gltf_negx_z_y__o3de_net_identity",
+ "gltf_export_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_gltf_import_matrix": [
+  [
+   -1.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  [
+   0.0,
+   1.0,
+   0.0,
+   0.0
+  ],
+  [
+   0.0,
+   0.0,
+   0.0,
+   1.0
+  ]
+ ],
+ "o3de_net_transform": "identity",
+ "stage_meters_per_unit": 1.0,
+ "mesh_id_rule": "meshhash-v1",
+ "count_convention": "visible-render (purpose default|render, not invisible)",
+ "scene": {
+  "env_root": "/World/envs",
+  "envs_exported": [
+   0,
+   1,
+   2,
+   3
+  ],
+  "max_envs": 16,
+  "skip": [
+   "/World/envs/env_[^/]+/Robot"
+  ],
+  "env_sources": {
+   "0": 0,
+   "1": 0,
+   "2": 0,
+   "3": 0
+  },
+  "task": "Isaac-Velocity-Rough-AnymalD",
+  "num_envs": 4,
+  "presets": [
+   "physics=newton_mjwarp"
+  ],
+  "articulations": [
+   {
+    "name": "robot",
+    "prim_path": "/World/envs/env_[^/]+/Robot",
+    "spawn_scale": null
+   }
+  ],
+  "clone_strategy": "sequential",
+  "world_prototype_layout": [
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ "mesh_assets": [
+  {
+   "mesh_asset_id": "rough_anymal/40241819679944cc",
+   "content_hash": "40241819679944cc5f90dfef09d34792ece40b6a77d229bca69fde8e59c7b04f",
+   "hash_rule": "meshhash-v1",
+   "file": "meshes/40241819679944cc.glb",
+   "usd_source": "/World/ground/terrain/mesh",
+   "usd_source_example": "/World/ground/terrain/mesh",
+   "bbox_min": [
+    -60.0,
+    -100.0,
+    -1.8085302114486694
+   ],
+   "bbox_max": [
+    60.0,
+    100.0,
+    1.5552978515625
+   ],
+   "src_points": 626312,
+   "src_faces": 1192968,
+   "tris": 1192968,
+   "has_uv": true,
+   "uv_primvar": null,
+   "uv_reason": "generated_box_projection",
+   "uv_generated": true,
+   "has_normals": false,
+   "normals_repaired": 0,
+   "normals_fallback_default": 0,
+   "implicit": null,
+   "primitives": [
+    {
+     "material_slot": "mesh",
+     "tris": 1192968,
+     "verts": 3578904
+    }
+   ]
+  }
+ ],
+ "materials": {
+  "/World/ground/terrain/visualMaterial": {
+   "source": "mdl:TilesMarbleSpiderWhiteBrickBondHoned.mdl",
+   "usd_path": "/World/ground/terrain/visualMaterial",
+   "material_outputs": [
+    "mdl:displacement",
+    "mdl:surface",
+    "mdl:volume"
+   ],
+   "mdl_sub_identifier": "TilesMarbleSpiderWhiteBrickBondHoned",
+   "project_uvw": true,
+   "uv_scale": [
+    0.25,
+    0.25
+   ]
+  }
+ },
+ "visual_prims": [
+  {
+   "prim_path": "/World/ground/terrain/mesh",
+   "mesh_asset_id": "rough_anymal/40241819679944cc",
+   "env": null,
+   "material": "/World/ground/terrain/visualMaterial",
+   "subset_materials": null,
+   "local_to_world": [
+    [
+     1.0,
+     0.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     1.0,
+     0.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     1.0,
+     0.0
+    ],
+    [
+     0.0,
+     0.0,
+     0.0,
+     1.0
+    ]
+   ],
+   "kind": "static",
+   "object": "ground",
+   "body_path": null,
+   "local_to_link": null
+  }
+ ],
+ "stats": {
+  "unique_meshes": 1,
+  "visual_prims": 1,
+  "replicated_prims": 0,
+  "tris_total": 1192968,
+  "normals_repaired": 0,
+  "normals_fallback_default": 0,
+  "seconds": 3.76
+ }
+}

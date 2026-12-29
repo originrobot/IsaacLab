@@ -1,0 +1,32 @@
+{
+  "mapping_version": 1,
+  "scene_id": "franka_table",
+  "robots": [
+    {
+      "name": "franka",
+      "links": [
+        {"link": "panda_link0", "size": [0.12, 0.12, 0.14], "color": [0.3, 0.3, 0.35]},
+        {"link": "panda_link1", "size": [0.12, 0.12, 0.2], "color": [0.35, 0.35, 0.4]},
+        {"link": "panda_link2", "size": [0.1, 0.1, 0.28], "color": [0.4, 0.4, 0.45]},
+        {"link": "panda_link3", "size": [0.1, 0.1, 0.14], "color": [0.45, 0.45, 0.5]},
+        {"link": "panda_link4", "size": [0.08, 0.08, 0.26], "color": [0.5, 0.5, 0.55]},
+        {"link": "panda_link5", "size": [0.07, 0.07, 0.1], "color": [0.55, 0.55, 0.6]},
+        {"link": "panda_link6", "size": [0.06, 0.06, 0.08], "color": [0.6, 0.6, 0.65]},
+        {"link": "panda_link7", "size": [0.05, 0.05, 0.06], "color": [0.65, 0.65, 0.7]},
+        {"link": "panda_hand", "size": [0.08, 0.08, 0.1], "color": [0.25, 0.25, 0.3]},
+        {"link": "panda_leftfinger", "size": [0.02, 0.02, 0.06], "color": [0.8, 0.25, 0.25]},
+        {"link": "panda_rightfinger", "size": [0.02, 0.02, 0.06], "color": [0.25, 0.25, 0.8]}
+      ]
+    }
+  ],
+  "static_objects": [
+    {"name": "table", "shape": "box", "size": [1.6, 0.9, 0.05], "position": [0.55, 0.0, 0.575], "color": [0.55, 0.4, 0.25]}
+  ],
+  "dynamic_objects": [
+    {"name": "cube_a", "shape": "box", "size": [0.08, 0.08, 0.08], "color": [0.9, 0.3, 0.2]},
+    {"name": "cube_b", "shape": "box", "size": [0.06, 0.06, 0.06], "color": [0.2, 0.5, 0.9]}
+  ],
+  "camera_mounts": [
+    {"link": "panda_hand", "offset_position": [0.0, 0.0, 0.05], "offset_quat_xyzw": [0.0, 0.0, 0.0, 1.0]}
+  ]
+}

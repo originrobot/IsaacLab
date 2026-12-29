@@ -446,6 +446,11 @@ class ManagerBasedEnv:
         if self.has_rtx_sensors and self.cfg.num_rerenders_on_reset > 0:
             for _ in range(self.cfg.num_rerenders_on_reset):
                 self.sim.render()
+        elif getattr(self.sim, "visualizers", ()):
+            # Standalone visualizers must publish the post-reset physics pose even
+            # when the scene has no RTX sensors. Native O3DE otherwise keeps the
+            # gym.make spawn pose until an external visualizer.step().
+            self.sim.render()
 
         # trigger recorder terms for post-reset calls
         self.recorder_manager.record_post_reset(env_ids)
@@ -507,6 +512,11 @@ class ManagerBasedEnv:
         if self.has_rtx_sensors and self.cfg.num_rerenders_on_reset > 0:
             for _ in range(self.cfg.num_rerenders_on_reset):
                 self.sim.render()
+        elif getattr(self.sim, "visualizers", ()):
+            # Standalone visualizers must publish the post-reset physics pose even
+            # when the scene has no RTX sensors. Native O3DE otherwise keeps the
+            # gym.make spawn pose until an external visualizer.step().
+            self.sim.render()
 
         # trigger recorder terms for post-reset calls
         self.recorder_manager.record_post_reset(env_ids)

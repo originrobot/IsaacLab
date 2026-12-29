@@ -251,6 +251,13 @@ def test_render_into_cameras_groups_renderers_and_reads_each_output(sim):
     second.render_batch.assert_called_once_with([data[1]])
     assert first.read_output.call_args_list == [call(data[0], cameras[0]), call(data[2], cameras[2])]
     second.read_output.assert_called_once_with(data[1], cameras[1])
+    assert first.update_camera.call_args_list == [
+        call(data[0], cameras[0].pos_w, cameras[0].quat_w_world, cameras[0].intrinsic_matrices),
+        call(data[2], cameras[2].pos_w, cameras[2].quat_w_world, cameras[2].intrinsic_matrices),
+    ]
+    second.update_camera.assert_called_once_with(
+        data[1], cameras[1].pos_w, cameras[1].quat_w_world, cameras[1].intrinsic_matrices
+    )
     for renderer in (first, second):
         renderer.render.assert_not_called()
         renderer.update_transforms.assert_called_once_with()

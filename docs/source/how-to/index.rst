@@ -256,6 +256,16 @@ How-to Guides
 
       .. container:: guide-entry
 
+         :doc:`使用O3DE native viewer运行状态量训练 </source/how-to/run_native_state_training>`
+
+         当前Windows部署的有限状态量RSL训练、回放和恢复命令。
+
+         .. container:: guide-metadata
+
+            :guide-tag-newton:`Newton` :guide-tag:`O3DE`
+
+      .. container:: guide-entry
+
          :doc:`Training MicroDuck </source/how-to/train_microduck>`
 
          Train flat or rough walking and scale its recipe for distributed training.

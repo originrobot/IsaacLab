@@ -1,0 +1,1 @@
+* Added an explicit native O3DE visualizer that sampled read-only SceneDataProvider publications into owned CPU pose arrays and mapped cached visual entities in-process, without legacy transport fallback.
